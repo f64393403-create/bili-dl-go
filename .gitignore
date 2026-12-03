@@ -1,0 +1,34 @@
+# Binaries / build artifacts
+/bili-dl
+/bili-dl.exe
+/bili-dl-gui
+/bili-dl-gui.exe
+/dist/
+/build/
+/bin/
+
+# Go test / coverage artifacts
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# IDE / editor
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Cookies / runtime secrets — NEVER commit
+cookies_all.txt
+cookies_bilibili.txt
+cookies_bilibili.txt.bak_*
+*.m4a
+*.mp4
+*.mkv
+*.webm
+!testdata/*.txt

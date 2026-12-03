@@ -1,0 +1,39 @@
+name: Release Binaries
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - run: test -z "$(gofmt -s -l cmd internal)"
+      - run: go vet ./...
+      - run: go test ./...
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Cross-compile release binaries
+        run: |
+          mkdir -p dist
+          GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/bili-dl-linux-amd64 ./cmd/bili-dl
+          GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/bili-dl-linux-arm64 ./cmd/bili-dl
+          GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/bili-dl-darwin-amd64 ./cmd/bili-dl
+          GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/bili-dl-darwin-arm64 ./cmd/bili-dl
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/bili-dl-windows-amd64.exe ./cmd/bili-dl
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*

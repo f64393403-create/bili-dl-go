@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>bili-dl 桌面版 — B 站视频与音频下载工具</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">B</div>
+        <div>
+          <div class="brand-title">
+            bili-dl <span class="version-pill" id="versionBadge">v0.2.9</span>
+          </div>
+          <div class="brand-sub">零依赖跨平台 B 站音视频下载器 · foobar2000 无损容器重封装</div>
+        </div>
+      </div>
+
+      <div class="status-cluster">
+        <button type="button" class="status-pill" id="cookiePill" title="点击导入或检查 B 站 Cookie">
+          <span class="dot" id="cookieDot"></span>
+          <span id="cookieStatusText">检查 Cookie...</span>
+        </button>
+        <button type="button" class="status-pill" id="toolchainPill" title="点击检查或更新托管的 yt-dlp / ffmpeg 组件">
+          <span class="dot" id="toolchainDot"></span>
+          <span id="toolchainStatusText">组件检测中...</span>
+        </button>
+      </div>
+
+      <div class="header-actions">
+        <button type="button" class="btn btn-ghost" id="btnOpenCookieModal">导入 Cookie</button>
+        <button type="button" class="btn btn-ghost" id="btnUpdateDeps">更新组件</button>
+        <button type="button" class="btn btn-ghost" id="btnOpenSettings">设置</button>
+        <button type="button" class="btn btn-danger-outline" id="btnQuit" title="关闭后台服务并退出">退出</button>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <main class="workspace">
+      <!-- Left Column: Download Studio -->
+      <section class="card studio-card">
+        <div class="section-header">
+          <h2>下载工作台</h2>
+          <span class="url-counter" id="urlCounter">0 个链接</span>
+        </div>
+
+        <!-- Mode Selector -->
+        <div class="field-label">下载模式</div>
+        <div class="mode-grid" role="radiogroup" aria-label="下载模式">
+          <button type="button" class="mode-card active" data-mode="all">
+            <div class="mode-name">视频 + 音频 <span class="mode-tag">all</span></div>
+            <div class="mode-desc">合并最高画质 MP4 + 提取无损 M4A</div>
+          </button>
+          <button type="button" class="mode-card" data-mode="v">
+            <div class="mode-name">仅视频 <span class="mode-tag">v</span></div>
+            <div class="mode-desc">仅保存合并后的 MP4 视频文件</div>
+          </button>
+          <button type="button" class="mode-card" data-mode="a">
+            <div class="mode-name">仅音频 <span class="mode-tag">a</span></div>
+            <div class="mode-desc">直下 M4A 并自动写入 +faststart</div>
+          </button>
+        </div>
+
+        <!-- URL Input -->
+        <div class="field-row-header">
+          <label class="field-label" for="urlInput">B 站链接（支持单条或多行批量，# 开头为注释）</label>
+          <label class="link-btn">
+            导入 .txt 列表
+            <input type="file" id="batchFileInput" accept=".txt,text/plain" hidden />
+          </label>
+        </div>
+        <textarea
+          id="urlInput"
+          class="url-textarea"
+          rows="5"
+          placeholder="https://www.bilibili.com/video/BV1xx411c7mD&#10;# 也可一次粘贴多个链接，按顺序逐个下载"
+          spellcheck="false"
+        ></textarea>
+
+        <!-- Primary Actions -->
+        <div class="action-row">
+          <div class="primary-btns">
+            <button type="button" class="btn btn-primary btn-lg" id="btnStartDownload">
+              开始下载
+            </button>
+            <button type="button" class="btn btn-warning btn-lg hidden" id="btnCancelDownload">
+              停止任务
+            </button>
+          </div>
+          <div class="folder-btns">
+            <button type="button" class="btn btn-secondary" data-open-dir="video">打开视频目录</button>
+            <button type="button" class="btn btn-secondary" data-open-dir="audio">打开音频目录</button>
+          </div>
+        </div>
+
+        <!-- Active Job Progress Card -->
+        <div class="progress-panel" id="progressPanel">
+          <div class="progress-top">
+            <span class="progress-title" id="progressTitle">空闲就绪</span>
+            <span class="progress-stats" id="progressStats">0.0%</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="progressFill" style="width: 0%"></div>
+          </div>
+          <div class="progress-sub" id="progressSub">粘贴 B 站视频链接并点击「开始下载」</div>
+        </div>
+
+        <!-- Recent Downloads -->
+        <div class="history-section">
+          <div class="section-header compact">
+            <h3>本次会话记录</h3>
+            <span class="muted-hint" id="dirSummaryHint"></span>
+          </div>
+          <div class="history-list" id="historyList">
+            <div class="empty-state">暂无下载记录</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Column: Live Log Console -->
+      <section class="card console-card">
+        <div class="section-header">
+          <h2>实时输出日志</h2>
+          <div class="console-actions">
+            <button type="button" class="btn btn-xs btn-ghost" id="btnCheckCookie">验证 Cookie</button>
+            <button type="button" class="btn btn-xs btn-ghost" id="btnClearLog">清空日志</button>
+          </div>
+        </div>
+        <div class="log-stream" id="logStream" role="log" aria-live="polite"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Cookie Import Modal -->
+  <div class="modal-backdrop hidden" id="cookieModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="cookieModalTitle">
+      <div class="modal-header">
+        <h3 id="cookieModalTitle">导入 B 站 Cookie（Netscape 格式）</h3>
+        <button type="button" class="icon-close" data-close-modal="cookieModal" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="privacy-callout">
+          <strong>隐私安全保护：</strong>仅提取域名列为 <code>bilibili</code> 的条目，其他网站 Cookie 在内存中直接丢弃，绝不写入磁盘或外发；覆盖旧文件前自动生成时间戳备份。
+        </div>
+
+        <div class="dropzone" id="cookieDropzone">
+          <div class="dropzone-title">将导出的 Cookie <code>.txt</code> 文件拖放到此处</div>
+          <div class="dropzone-sub">支持浏览器扩展 Cookie-Editor / Get cookies.txt Locally 导出的 Netscape 格式</div>
+          <label class="btn btn-secondary btn-sm">
+            选择 .txt 文件
+            <input type="file" id="cookieFileInput" accept=".txt,text/plain" hidden />
+          </label>
+        </div>
+
+        <label class="field-label" for="cookieRawInput">或直接粘贴 Netscape Cookie 文本：</label>
+        <textarea
+          id="cookieRawInput"
+          class="code-textarea"
+          rows="6"
+          placeholder="# Netscape HTTP Cookie File&#10;.bilibili.com	TRUE	/	FALSE	0	SESSDATA	..."
+          spellcheck="false"
+        ></textarea>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-open-dir="cookie">打开 Cookie 目录</button>
+        <div class="spacer"></div>
+        <button type="button" class="btn btn-secondary" data-close-modal="cookieModal">取消</button>
+        <button type="button" class="btn btn-primary" id="btnSubmitCookie">提取并验证</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop hidden" id="settingsModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+      <div class="modal-header">
+        <h3 id="settingsModalTitle">偏好设置（保存至 config.toml）</h3>
+        <button type="button" class="icon-close" data-close-modal="settingsModal" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body form-stack">
+        <div class="form-group">
+          <label class="field-label" for="cfgMode">默认下载模式</label>
+          <select id="cfgMode" class="text-input">
+            <option value="all">all — 视频 + 音频（合并 MP4 + 提取 M4A）</option>
+            <option value="v">v — 仅视频（MP4）</option>
+            <option value="a">a — 仅音频（M4A +faststart）</option>
+          </select>
+        </div>
+
+        <div class="form-group">
+          <label class="field-label" for="cfgVideoDir">视频保存目录（video_dir）</label>
+          <input type="text" id="cfgVideoDir" class="text-input" spellcheck="false" />
+        </div>
+
+        <div class="form-group">
+          <label class="field-label" for="cfgAudioDir">音频保存目录（audio_dir）</label>
+          <input type="text" id="cfgAudioDir" class="text-input" spellcheck="false" />
+        </div>
+
+        <div class="form-group">
+          <label class="field-label" for="cfgCookieDir">Cookie 目录（cookie_dir）</label>
+          <input type="text" id="cfgCookieDir" class="text-input" spellcheck="false" />
+        </div>
+
+        <div class="form-group">
+          <label class="field-label" for="cfgProxy">网络代理（proxy，支持 http:// 或 socks5://）</label>
+          <input type="text" id="cfgProxy" class="text-input" placeholder="例如 http://127.0.0.1:7890（留空则自动读取环境变量）" spellcheck="false" />
+          <label class="checkbox-row">
+            <input type="checkbox" id="cfgProxyExplicitEmpty" />
+            <span>强制直连（写入 <code>proxy = ""</code>，忽略系统 HTTPS_PROXY / HTTP_PROXY）</span>
+          </label>
+        </div>
+
+        <div class="form-group">
+          <label class="checkbox-row">
+            <input type="checkbox" id="cfgInsecure" />
+            <span>跳过 TLS 证书校验（<code>insecure = true</code>，仅限特殊网络环境）</span>
+          </label>
+        </div>
+
+        <div class="muted-hint" id="cfgFilePathHint"></div>
+      </div>
+      <div class="modal-footer">
+        <div class="spacer"></div>
+        <button type="button" class="btn btn-secondary" data-close-modal="settingsModal">取消</button>
+        <button type="button" class="btn btn-primary" id="btnSaveSettings">保存设置</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
