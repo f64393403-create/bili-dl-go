@@ -139,29 +139,29 @@
   <div class="modal-backdrop hidden" id="cookieModal">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="cookieModalTitle">
       <div class="modal-header">
-        <h3 id="cookieModalTitle">导入 B 站 Cookie（Netscape 格式）</h3>
+        <h3 id="cookieModalTitle">导入 B 站 Cookie（Netscape 或 Header 字符串）</h3>
         <button type="button" class="icon-close" data-close-modal="cookieModal" aria-label="关闭">×</button>
       </div>
       <div class="modal-body">
         <div class="privacy-callout">
-          <strong>隐私安全保护：</strong>仅提取域名列为 <code>bilibili</code> 的条目，其他网站 Cookie 在内存中直接丢弃，绝不写入磁盘或外发；覆盖旧文件前自动生成时间戳备份。
+          <strong>隐私安全保护：</strong>同时支持 Netscape 格式与浏览器请求头 <code>key=value; ...</code> 格式（如 <code>cookie.txt</code>）。多站点导出文件仅保留 <code>bilibili</code> 条目，其他网站 Cookie 在内存中直接丢弃；落盘前自动标准化并生成时间戳备份。
         </div>
 
         <div class="dropzone" id="cookieDropzone">
-          <div class="dropzone-title">将导出的 Cookie <code>.txt</code> 文件拖放到此处</div>
-          <div class="dropzone-sub">支持浏览器扩展 Cookie-Editor / Get cookies.txt Locally 导出的 Netscape 格式</div>
+          <div class="dropzone-title">将 Cookie <code>.txt</code> 文件拖放到此处</div>
+          <div class="dropzone-sub">支持浏览器扩展导出的 Netscape 格式，或开发者工具复制的 <code>buvid3=...; SESSDATA=...</code> 文本</div>
           <label class="btn btn-secondary btn-sm">
             选择 .txt 文件
             <input type="file" id="cookieFileInput" accept=".txt,text/plain" hidden />
           </label>
         </div>
 
-        <label class="field-label" for="cookieRawInput">或直接粘贴 Netscape Cookie 文本：</label>
+        <label class="field-label" for="cookieRawInput">或直接粘贴 Cookie 文本（Netscape 或 <code>key=value; ...</code>）：</label>
         <textarea
           id="cookieRawInput"
           class="code-textarea"
           rows="6"
-          placeholder="# Netscape HTTP Cookie File&#10;.bilibili.com	TRUE	/	FALSE	0	SESSDATA	..."
+          placeholder="buvid3=...; SESSDATA=...; bili_jct=...; DedeUserID=...&#10;# 或粘贴 # Netscape HTTP Cookie File 格式"
           spellcheck="false"
         ></textarea>
       </div>

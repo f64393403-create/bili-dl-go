@@ -671,7 +671,7 @@ func (s *Server) Handler() http.Handler {
 		imp := ImportCookieContentFn(req.Content, req.Filename, cookieDir, "")
 		s.emitMessages(imp.Messages)
 		if !imp.Success {
-			errTxt := "导入失败，请确认文件为包含 bilibili 条目的 Netscape 格式 Cookie"
+			errTxt := "导入失败，请确认内容为包含 B 站 Cookie 的 Netscape 格式或请求头 key=value; ... 字符串"
 			if len(imp.Messages) > 0 {
 				errTxt = imp.Messages[len(imp.Messages)-1].Text
 			}
@@ -1023,7 +1023,7 @@ func (s *Server) runDownloadJob(ctx context.Context, urls []string, mode string)
 
 	cookieStatus := s.RefreshCookie(true)
 	if !cookieStatus.Ready {
-		s.emitLog("error", "[失败] 没有可用的 B 站 Cookie，请点击顶部「导入 Cookie」拖入或粘贴导出的 Netscape Cookie")
+		s.emitLog("error", "[失败] 没有可用的 B 站 Cookie，请点击顶部「导入 Cookie」拖入 .txt 文件或直接粘贴 Cookie（支持 Netscape 或 key=value; ... 格式）")
 		return
 	}
 

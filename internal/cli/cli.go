@@ -201,9 +201,9 @@ func PrepareCookie(opts Options) bool {
 	}
 	fmt.Fprintln(ui.Stderr)
 	ui.Error("[失败] 没有可用的 B 站 Cookie。")
-	ui.Warn("  请先在浏览器登录 bilibili.com，然后导出 Cookie（Netscape 格式），")
-	ui.Warn(fmt.Sprintf("  将导出的 .txt 文件放入以下目录：%s", baseDir))
-	ui.Warn("  支持任意文件名，只要文件包含 bilibili 条目即可自动识别。")
+	ui.Warn("  请先在浏览器登录 bilibili.com，然后导出或复制 Cookie（支持 Netscape 格式或请求头 key=value; ... 格式），")
+	ui.Warn(fmt.Sprintf("  将保存的 .txt 文件（如 cookie.txt）放入以下目录：%s", baseDir))
+	ui.Warn("  支持任意文件名，只要文件包含 B 站 Cookie 条目即可自动识别并转换。")
 	fmt.Fprintln(ui.Stderr)
 	return false
 }

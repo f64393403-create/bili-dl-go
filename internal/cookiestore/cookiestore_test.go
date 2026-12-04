@@ -218,6 +218,32 @@ func TestEnsureCookieOrchestration(t *testing.T) {
 	if resFail := cookiestore.EnsureCookie(failDir); resFail.Ready {
 		t.Fatal("expected Ready=false when ImportCookie fails")
 	}
+
+	// 5. cookie.txt in HTTP Cookie header format -> imported into Netscape and validated
+	hdrDir := t.TempDir()
+	hdrSample, err := os.ReadFile(filepath.Join("..", "..", "testdata", "sample_cookie_header.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(hdrDir, "cookie.txt"), hdrSample, 0o644)
+	cookiestore.ImportCookieFn = cookiesource.ImportCookie
+	resHdr := cookiestore.EnsureCookie(hdrDir)
+	if !resHdr.Ready {
+		t.Fatalf("expected Ready=true for cookie.txt header format, got %+v", resHdr)
+	}
+
+	// 6. Raw HTTP Cookie header saved directly as cookies_bilibili.txt -> normalized in-place
+	directDir := t.TempDir()
+	directPath := cookiestore.BiliCookiePath(directDir)
+	_ = os.WriteFile(directPath, hdrSample, 0o600)
+	resDirect := cookiestore.EnsureCookie(directDir)
+	if !resDirect.Ready {
+		t.Fatalf("expected Ready=true when cookies_bilibili.txt contains raw header cookies, got %+v", resDirect)
+	}
+	converted, _ := os.ReadFile(directPath)
+	if !strings.HasPrefix(string(converted), "# Netscape HTTP Cookie File\n") {
+		t.Fatalf("expected cookies_bilibili.txt converted to Netscape format, got %q", string(converted))
+	}
 }
 
 func hasMsg(msgs []config.Message, sub string) bool {

@@ -24,6 +24,8 @@ coverage.html
 Thumbs.db
 
 # Cookies / runtime secrets — NEVER commit
+cookie.txt
+cookies.txt
 cookies_all.txt
 cookies_bilibili.txt
 cookies_bilibili.txt.bak_*

@@ -187,14 +187,29 @@ func Validate(cookieDir string) ValidationResult {
 }
 
 // EnsureCookie orchestrates validate -> import -> re-validate as a single domain call.
+// If cookies_bilibili.txt itself was manually saved in HTTP Cookie header format,
+// it is automatically normalized in-place into Netscape format before validation.
 func EnsureCookie(cookieDir string) EnsureResult {
 	var msgs []config.Message
 
-	res := Validate(cookieDir)
-	if res.Valid {
-		return EnsureResult{Ready: true, Messages: res.Messages}
+	path := BiliCookiePath(cookieDir)
+	if existingLines := cookiesource.ReadLines(path); cookiesource.HasHeaderBiliCookies(existingLines) {
+		imp := cookiesource.ImportCookieContent(strings.Join(existingLines, "\n"), config.BiliCookieFilename, cookieDir, path)
+		msgs = append(msgs, imp.Messages...)
+		if imp.Success {
+			res := Validate(cookieDir)
+			msgs = append(msgs, res.Messages...)
+			if res.Valid {
+				return EnsureResult{Ready: true, Messages: msgs}
+			}
+		}
+	} else {
+		res := Validate(cookieDir)
+		if res.Valid {
+			return EnsureResult{Ready: true, Messages: res.Messages}
+		}
+		msgs = append(msgs, res.Messages...)
 	}
-	msgs = append(msgs, res.Messages...)
 
 	src := cookiesource.FindSource(cookieDir)
 	if src == "" {

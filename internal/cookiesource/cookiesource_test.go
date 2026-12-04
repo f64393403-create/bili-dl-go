@@ -251,3 +251,127 @@ func TestImportCookieContent(t *testing.T) {
 		t.Fatalf("privacy filter failed on ImportCookieContent: %q, err=%v", string(raw), err)
 	}
 }
+
+func sampleHeaderCookieData(t *testing.T) []byte {
+	t.Helper()
+	p := filepath.Join("..", "..", "testdata", "sample_cookie_header.txt")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("failed reading sample header cookies: %v", err)
+	}
+	return b
+}
+
+func TestImportHTTPCookieHeaderFormat(t *testing.T) {
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "cookie.txt")
+	if err := os.WriteFile(src, sampleHeaderCookieData(t), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := cookiesource.FindSource(tmp); got != src {
+		t.Fatalf("FindSource failed on cookie.txt header format: got %q, want %q", got, src)
+	}
+
+	res := cookiesource.ImportCookie(tmp, "")
+	if !res.Success || res.Count != 19 {
+		t.Fatalf("expected 19 cookies imported from cookie.txt, got %+v", res)
+	}
+
+	outPath := cookiestore.BiliCookiePath(tmp)
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("missing cookies_bilibili.txt: %v", err)
+	}
+	content := string(raw)
+	if !strings.HasPrefix(content, "# Netscape HTTP Cookie File\n") {
+		t.Fatalf("missing Netscape magic header: %q", content)
+	}
+
+	lines := cookiesource.ReadLines(outPath)
+	for _, line := range lines {
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		if len(fields) != 7 {
+			t.Fatalf("expected exact 7 Netscape columns, got %d in %q", len(fields), line)
+		}
+		if fields[0] != ".bilibili.com" || fields[1] != "TRUE" || fields[2] != "/" || fields[3] != "FALSE" || fields[4] != "0" {
+			t.Fatalf("unexpected Netscape metadata columns in %q", line)
+		}
+	}
+
+	if sess := cookiestore.ExtractSessdata(lines); sess != "sample_sess%2C1800000000%2C12345%2A81SampleToken_Value" {
+		t.Fatalf("unexpected extracted SESSDATA: %q", sess)
+	}
+	for _, want := range []string{
+		`bmg_af_sc` + "\t" + `{"none":{"on":1,"def":"i1.hdslb.com"},"sgp":{"on":1,"def":"i1-sgp.hdslb.com"}}`,
+		`cmci9xde` + "\t" + `U2FsdGVkX1+SampleBase64ValueWithPlus/Slash==`,
+		`rpdid` + "\t" + `|(k|R~RlJJYm0J'u~))kJ)JR)`,
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("complex cookie value corrupted or missing: want %q in:\n%s", want, content)
+		}
+	}
+}
+
+func TestHeaderPrefixesBOMQuotesDedupAndPrivacy(t *testing.T) {
+	// 1. Privacy: non-Bilibili Cookie headers & URLs must be rejected even if values mention bilibili or SESSDATA
+	for _, rejected := range []string{
+		"sessionid=secret123; csrftoken=abc; utm_source=bilibili",
+		"other_cookie=SESSDATA; theme=dark",
+		"https://www.bilibili.com/video/BV1xx411c7mD?SESSDATA=1",
+		`mode = "a"`,
+		"Set-Cookie: SESSDATA=evil; Domain=.example.com; Path=/; HttpOnly",
+	} {
+		if cookiesource.IsBiliLine(rejected) {
+			t.Fatalf("expected non-bilibili line to be rejected: %q", rejected)
+		}
+		tmp := t.TempDir()
+		if res := cookiesource.ImportCookieContent(rejected, "bad.txt", tmp, ""); res.Success {
+			t.Fatalf("expected ImportCookieContent failure for %q", rejected)
+		}
+	}
+
+	// 2. UTF-8 BOM, Cookie:/Set-Cookie: prefixes, outer quotes, and duplicate key deduplication
+	tmp := t.TempDir()
+	varied := "\uFEFF" + strings.Join([]string{
+		`"Cookie: buvid3=b3; SESSDATA=; PVID=1;"`,
+		`Set-Cookie: SESSDATA=final_sess; Domain=.bilibili.com; Path=/; HttpOnly; Secure`,
+		`Set-Cookie: other_secret=drop_me; Domain=.example.com; Path=/`,
+		`'bili_jct=csrf_ok; empty_val='`,
+	}, "\r\n")
+	res := cookiesource.ImportCookieContent(varied, "devtools.txt", tmp, "")
+	if !res.Success {
+		t.Fatalf("expected ImportCookieContent success on varied header formats, got %+v", res)
+	}
+	lines := cookiesource.ReadLines(cookiestore.BiliCookiePath(tmp))
+	if got := cookiestore.ExtractSessdata(lines); got != "final_sess" {
+		t.Fatalf("expected deduplicated SESSDATA 'final_sess', got %q", got)
+	}
+	raw, _ := os.ReadFile(cookiestore.BiliCookiePath(tmp))
+	if strings.Contains(string(raw), "drop_me") {
+		t.Fatalf("other-domain Set-Cookie leaked: %s", string(raw))
+	}
+	if !strings.Contains(string(raw), "bili_jct\tcsrf_ok") || !strings.Contains(string(raw), "empty_val\t\n") {
+		t.Fatalf("expected bili_jct and empty_val preserved: %s", string(raw))
+	}
+
+	// 3. Candidate selection prefers file containing SESSDATA over guest buvid3-only file
+	candDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(candDir, "a_guest.txt"), []byte("buvid3=only_device_id; PVID=1"), 0o644)
+	loggedPath := filepath.Join(candDir, "z_cookie.txt")
+	_ = os.WriteFile(loggedPath, []byte("buvid3=dev; SESSDATA=logged_in_sess; bili_jct=1"), 0o644)
+	if got := cookiesource.FindSource(candDir); got != loggedPath {
+		t.Fatalf("expected FindSource to prefer candidate with SESSDATA (%q), got %q", loggedPath, got)
+	}
+
+	// 4. HasHeaderBiliCookies distinguishes raw header files from Netscape files
+	if !cookiesource.HasHeaderBiliCookies([]string{"buvid3=1; SESSDATA=abc"}) {
+		t.Fatal("expected HasHeaderBiliCookies true on raw header")
+	}
+	if cookiesource.HasHeaderBiliCookies([]string{".bilibili.com\tTRUE\t/\tFALSE\t0\tSESSDATA\tabc"}) {
+		t.Fatal("expected HasHeaderBiliCookies false on Netscape lines")
+	}
+}

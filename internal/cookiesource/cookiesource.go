@@ -1,11 +1,13 @@
 // Package cookiesource handles Bilibili cookie source auto-detection and import.
 //
-// Single responsibility: find a .txt file containing Bilibili cookie entries
-// and extract only those lines into cookies_bilibili.txt.
+// Single responsibility: find a .txt file (or raw text) containing Bilibili
+// cookie entries — either Netscape HTTP Cookie File lines or semicolon-delimited
+// HTTP Cookie header strings (key=value; ...) — and write normalized Netscape
+// entries into cookies_bilibili.txt.
 //
 // Pure logic — returns ImportResult values and never calls ui functions directly.
 //
-// Privacy invariant: only Bilibili-domain cookie lines are extracted; other-site
+// Privacy invariant: only Bilibili cookie entries are extracted; other-site
 // cookies are never parsed, stored, or sent anywhere.
 package cookiesource
 
@@ -27,6 +29,26 @@ var (
 	WriteFileFn = os.WriteFile
 )
 
+// biliSignatureCookieNames are Bilibili-specific cookie keys used to confirm
+// that a domainless HTTP Cookie header string originates from bilibili.com
+// rather than an unrelated site.
+var biliSignatureCookieNames = map[string]struct{}{
+	"SESSDATA":          {},
+	"bili_jct":          {},
+	"DedeUserID":        {},
+	"DedeUserID__ckMd5": {},
+	"bili_ticket":       {},
+	"buvid3":            {},
+	"buvid4":            {},
+	"buvid_fp":          {},
+	"LIVE_BUVID":        {},
+}
+
+type cookiePair struct {
+	Name  string
+	Value string
+}
+
 // ImportResult holds the outcome of a cookie import attempt.
 type ImportResult struct {
 	Success  bool
@@ -40,6 +62,7 @@ func normalizeTextLines(raw []byte) []string {
 		return nil
 	}
 	text := strings.ToValidUTF8(string(raw), "\uFFFD")
+	text = strings.TrimPrefix(text, "\uFEFF")
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
 	text = strings.TrimSuffix(text, "\n")
@@ -50,7 +73,7 @@ func normalizeTextLines(raw []byte) []string {
 }
 
 // ReadLines reads a cookie file's lines, returning nil on I/O error or empty file.
-// Invalid UTF-8 sequences are replaced rather than failing.
+// Invalid UTF-8 sequences are replaced rather than failing, and UTF-8 BOM is stripped.
 func ReadLines(path string) []string {
 	raw, err := ReadFileFn(path)
 	if err != nil || len(raw) == 0 {
@@ -64,9 +87,101 @@ func StripHTTPOnly(line string) string {
 	return strings.TrimPrefix(line, "#HttpOnly_")
 }
 
+// isCookieToken checks whether s is a valid RFC 2616 / RFC 6265 cookie-name token.
+func isCookieToken(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b <= 0x20 || b >= 0x7F {
+			return false
+		}
+		switch b {
+		case '(', ')', '<', '>', '@', ',', ';', ':', '\\', '"', '/', '[', ']', '?', '=', '{', '}':
+			return false
+		}
+	}
+	return true
+}
+
+func isBiliSignatureCookieName(name string) bool {
+	_, ok := biliSignatureCookieNames[name]
+	return ok
+}
+
+func sanitizeCookieValue(val string) string {
+	val = strings.TrimSpace(val)
+	val = strings.ReplaceAll(val, "\t", "")
+	val = strings.ReplaceAll(val, "\r", "")
+	val = strings.ReplaceAll(val, "\n", "")
+	return val
+}
+
+// parseHeaderLine parses semicolon-delimited HTTP Cookie header pairs (key=value; ...)
+// or a Set-Cookie header line. Tab-delimited Netscape lines and comments return nil.
+func parseHeaderLine(line string) []cookiePair {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.Contains(trimmed, "\t") {
+		return nil
+	}
+
+	if len(trimmed) >= 2 {
+		if (strings.HasPrefix(trimmed, "\"") && strings.HasSuffix(trimmed, "\"")) ||
+			(strings.HasPrefix(trimmed, "'") && strings.HasSuffix(trimmed, "'") && strings.Contains(trimmed[1:len(trimmed)-1], "=")) {
+			trimmed = strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+		}
+	}
+
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "set-cookie:") {
+		rest := strings.TrimSpace(trimmed[len("set-cookie:"):])
+		segs := strings.Split(rest, ";")
+		if len(segs) == 0 {
+			return nil
+		}
+		for _, attr := range segs[1:] {
+			k, v, ok := strings.Cut(strings.TrimSpace(attr), "=")
+			if ok && strings.EqualFold(strings.TrimSpace(k), "domain") {
+				if !strings.Contains(strings.ToLower(v), "bilibili") {
+					return nil
+				}
+			}
+		}
+		name, val, ok := strings.Cut(strings.TrimSpace(segs[0]), "=")
+		if !ok || !isCookieToken(name) {
+			return nil
+		}
+		return []cookiePair{{Name: name, Value: sanitizeCookieValue(val)}}
+	}
+
+	if strings.HasPrefix(lower, "cookie:") {
+		trimmed = strings.TrimSpace(trimmed[len("cookie:"):])
+	}
+
+	segs := strings.Split(trimmed, ";")
+	var pairs []cookiePair
+	for _, seg := range segs {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		name, val, ok := strings.Cut(seg, "=")
+		if !ok || !isCookieToken(name) {
+			continue
+		}
+		pairs = append(pairs, cookiePair{
+			Name:  name,
+			Value: sanitizeCookieValue(val),
+		})
+	}
+	return pairs
+}
+
 // IsBiliLine reports whether line is a Bilibili cookie entry (not a comment and
 // not an other-site cookie). For 7-column Netscape lines, the domain column is
-// checked directly so other-site cookies mentioning "bilibili" in values cannot leak.
+// checked directly; for HTTP Cookie header lines, Bilibili signature cookie names
+// are matched so other-site cookies mentioning "bilibili" in values cannot leak.
 func IsBiliLine(line string) bool {
 	stripped := StripHTTPOnly(line)
 	if strings.HasPrefix(stripped, "#") {
@@ -76,7 +191,113 @@ func IsBiliLine(line string) bool {
 	if len(fields) >= 7 {
 		return strings.Contains(fields[0], "bilibili")
 	}
-	return strings.Contains(stripped, "bilibili")
+	for _, p := range parseHeaderLine(line) {
+		if isBiliSignatureCookieName(p.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasHeaderBiliCookies reports whether lines contain HTTP Cookie header-formatted
+// Bilibili cookies without any 7-column Netscape Bilibili entries.
+func HasHeaderBiliCookies(lines []string) bool {
+	hasHeader := false
+	for _, rawLine := range lines {
+		stripped := StripHTTPOnly(rawLine)
+		if strings.HasPrefix(stripped, "#") {
+			continue
+		}
+		fields := strings.Split(stripped, "\t")
+		if len(fields) >= 7 && strings.Contains(fields[0], "bilibili") {
+			return false
+		}
+		for _, p := range parseHeaderLine(rawLine) {
+			if isBiliSignatureCookieName(p.Name) {
+				hasHeader = true
+			}
+		}
+	}
+	return hasHeader
+}
+
+func hasSessdataInLines(lines []string) bool {
+	for _, rawLine := range lines {
+		stripped := StripHTTPOnly(rawLine)
+		if strings.HasPrefix(stripped, "#") {
+			continue
+		}
+		fields := strings.Split(stripped, "\t")
+		if len(fields) >= 7 {
+			if strings.Contains(fields[0], "bilibili") && fields[5] == "SESSDATA" && fields[6] != "" {
+				return true
+			}
+			continue
+		}
+		for _, p := range parseHeaderLine(rawLine) {
+			if p.Name == "SESSDATA" && p.Value != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func extractBiliNetscapeLines(lines []string) []string {
+	var out []string
+	netscapeNames := make(map[string]struct{})
+	var headerPairs []cookiePair
+	hasBiliHeader := false
+
+	for _, rawLine := range lines {
+		stripped := StripHTTPOnly(rawLine)
+		if strings.HasPrefix(stripped, "#") {
+			continue
+		}
+		fields := strings.Split(stripped, "\t")
+		if len(fields) >= 7 {
+			if strings.Contains(fields[0], "bilibili") {
+				// Fix Netscape column 2 (domain-match flag): dot-prefixed domains -> TRUE.
+				if strings.HasPrefix(fields[0], ".") && fields[1] != "TRUE" {
+					fields[1] = "TRUE"
+				}
+				netscapeNames[fields[5]] = struct{}{}
+				out = append(out, strings.Join(fields, "\t"))
+			}
+			continue
+		}
+
+		pairs := parseHeaderLine(rawLine)
+		for _, p := range pairs {
+			if isBiliSignatureCookieName(p.Name) {
+				hasBiliHeader = true
+			}
+			headerPairs = append(headerPairs, p)
+		}
+	}
+
+	if hasBiliHeader {
+		idxByName := make(map[string]int, len(headerPairs))
+		var deduped []cookiePair
+		for _, p := range headerPairs {
+			if _, exists := netscapeNames[p.Name]; exists {
+				continue
+			}
+			if idx, seen := idxByName[p.Name]; seen {
+				if p.Value != "" || deduped[idx].Value == "" {
+					deduped[idx].Value = p.Value
+				}
+				continue
+			}
+			idxByName[p.Name] = len(deduped)
+			deduped = append(deduped, p)
+		}
+		for _, p := range deduped {
+			out = append(out, fmt.Sprintf(".bilibili.com\tTRUE\t/\tFALSE\t0\t%s\t%s", p.Name, p.Value))
+		}
+	}
+
+	return out
 }
 
 func resolveDir(cookieDir string) string {
@@ -107,14 +328,27 @@ func candidates(cookieDir string) []string {
 }
 
 func firstBiliSource(cands []string) string {
+	firstAny := ""
 	for _, c := range cands {
-		for _, line := range ReadLines(c) {
+		lines := ReadLines(c)
+		isBili := false
+		for _, line := range lines {
 			if IsBiliLine(line) {
-				return c
+				isBili = true
+				break
 			}
 		}
+		if !isBili {
+			continue
+		}
+		if hasSessdataInLines(lines) {
+			return c
+		}
+		if firstAny == "" {
+			firstAny = c
+		}
 	}
-	return ""
+	return firstAny
 }
 
 // FindSource scans cookieDir (or ConfigDir if empty) for the first .txt file
@@ -125,12 +359,7 @@ func FindSource(cookieDir string) string {
 
 func writeFilteredBiliLines(lines []string, srcLabel, srcPath, cookieDir, dest string, prefixMsgs []config.Message) ImportResult {
 	msgs := append([]config.Message{}, prefixMsgs...)
-	var biliLines []string
-	for _, line := range lines {
-		if IsBiliLine(line) {
-			biliLines = append(biliLines, line)
-		}
-	}
+	biliLines := extractBiliNetscapeLines(lines)
 	if len(biliLines) == 0 {
 		msgs = append(msgs, config.Message{
 			Level: "error",
@@ -150,17 +379,7 @@ func writeFilteredBiliLines(lines []string, srcLabel, srcPath, cookieDir, dest s
 		}
 	}
 
-	// Fix Netscape column 2 (domain-match flag): dot-prefixed domains -> TRUE.
-	// Also strip #HttpOnly_ prefix that browser extensions add for HttpOnly cookies.
-	out := []string{"# Netscape HTTP Cookie File"}
-	for _, rawLine := range biliLines {
-		line := StripHTTPOnly(rawLine)
-		fields := strings.Split(line, "\t")
-		if len(fields) >= 7 && strings.HasPrefix(fields[0], ".") && fields[1] != "TRUE" {
-			fields[1] = "TRUE"
-		}
-		out = append(out, strings.Join(fields, "\t"))
-	}
+	out := append([]string{"# Netscape HTTP Cookie File"}, biliLines...)
 
 	_ = os.MkdirAll(filepath.Dir(dst), 0o755)
 	if err := WriteFileFn(dst, []byte(strings.Join(out, "\n")+"\n"), 0o600); err != nil {
@@ -178,8 +397,9 @@ func writeFilteredBiliLines(lines []string, srcLabel, srcPath, cookieDir, dest s
 	return ImportResult{Success: true, Messages: msgs, Count: len(biliLines), Source: srcPath}
 }
 
-// ImportCookieContent filters raw Netscape cookie text in memory (retaining only
-// Bilibili-domain lines), backs up any existing cookies_bilibili.txt, and writes dest.
+// ImportCookieContent filters raw Netscape or HTTP Cookie header text in memory
+// (retaining only Bilibili cookies), backs up any existing cookies_bilibili.txt,
+// and writes normalized Netscape entries to dest.
 func ImportCookieContent(rawContent, sourceLabel, cookieDir, dest string) ImportResult {
 	label := strings.TrimSpace(sourceLabel)
 	if label == "" {

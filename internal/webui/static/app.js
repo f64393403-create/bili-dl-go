@@ -273,7 +273,7 @@
   $("btnSubmitCookie").addEventListener("click", async () => {
     const content = cookieRawInput.value;
     if (!content.trim()) {
-      appendLog("warn", "[提示] 请先拖入 .txt 文件或粘贴 Netscape Cookie 内容", null);
+      appendLog("warn", "[提示] 请先拖入 .txt 文件或粘贴 Cookie 内容（支持 Netscape 或 key=value; ... 格式）", null);
       return;
     }
     try {

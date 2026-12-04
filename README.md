@@ -63,19 +63,24 @@ mirror base URLs). Existing `PATH` installations are reused automatically; run
 
 ### Cookies (one-time)
 
-Bilibili requires a login cookie. Use any browser extension that exports
-cookies in **Netscape format** (Cookie-Editor, Get cookies.txt, etc.):
+Bilibili requires a login cookie. Both **Netscape format** (Cookie-Editor,
+Get cookies.txt, etc.) and raw **HTTP `Cookie` header strings** (`key=value; ...`
+copied from browser DevTools Network headers, e.g. `cookie.txt`) are supported:
 
 1. Log in to [bilibili.com](https://www.bilibili.com)
-2. Export cookies — the file should look like:
+2. Export or copy cookies in either format:
 
    ```text
+   # Option A — HTTP Cookie header string (e.g. cookie.txt from DevTools):
+   buvid3=...; SESSDATA=<session>; bili_jct=<csrf>; DedeUserID=<uid>
+
+   # Option B — Netscape HTTP Cookie File:
    # Netscape HTTP Cookie File
    .bilibili.com	TRUE	/	FALSE	0	SESSDATA	<session>
    .bilibili.com	TRUE	/	FALSE	0	bili_jct	<csrf>
    ```
 
-3. Save the exported `.txt` file in the cookie directory (any filename works):
+3. Save the `.txt` file in the cookie directory (any filename works, or import/paste via the GUI):
 
 | OS | Cookie directory |
 |---|---|

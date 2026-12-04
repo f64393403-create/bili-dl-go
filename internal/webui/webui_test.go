@@ -221,6 +221,17 @@ func TestEndpointsSettingsCookiesOpenDirAndShutdown(t *testing.T) {
 	if wImp.Code != http.StatusOK || !strings.Contains(wImp.Body.String(), "tester") {
 		t.Fatalf("cookie import failed: %d %s", wImp.Code, wImp.Body.String())
 	}
+	hdrSample, err := os.ReadFile(filepath.Join("..", "..", "testdata", "sample_cookie_header.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdrImpBody, _ := json.Marshal(map[string]string{
+		"filename": "cookie.txt",
+		"content":  string(hdrSample),
+	})
+	if wHdrImp := doAuth(http.MethodPost, "/api/cookies/import", string(hdrImpBody)); wHdrImp.Code != http.StatusOK {
+		t.Fatalf("header cookie.txt import failed: %d %s", wHdrImp.Code, wHdrImp.Body.String())
+	}
 	if wImpBad := doAuth(http.MethodPost, "/api/cookies/import", `{"content":"no-bili"}`); wImpBad.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on non-bili cookie content, got %d", wImpBad.Code)
 	}

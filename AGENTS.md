@@ -35,7 +35,7 @@ bili_dl_go/
 
 ## 3. 核心工程不变量
 
-1. **Cookie 隐私不变量**：仅保留 B 站域名 Cookie 条目（7 列 Netscape 行按第 1 列域名精确匹配 `bilibili`，杜绝其他站点因 value 含 `bilibili` 字样而泄漏），落盘前自动备份旧 `cookies_bilibili.txt`。
+1. **Cookie 隐私不变量**：同时支持 7 列 Netscape 格式与浏览器请求头 `key=value; ...` 格式（自动标准化为 Netscape 格式供 `yt-dlp` 消费）；7 列 Netscape 行按第 1 列域名精确匹配 `bilibili`，请求头行按 B 站特征 Cookie 名精确识别（杜绝其他站点因 value 含 `bilibili` 字样或非 B 站请求头泄漏），落盘前自动备份旧 `cookies_bilibili.txt`。
 2. **foobar2000 音频容器标准化**：`a` 模式直下音频与 `all` 模式从视频抽流音频**两条路径**均经过 `ffmpeg.RepairAudioContainer`（`-c:a copy -movflags +faststart` + UUID 临时文件 + 0.5 体积比阈值）。
 3. **产物优先于退出码**：Phase 1 与 Phase 2 均以实际产出（预测路径非空 / 目标文件存在）作为成功判据，`yt-dlp` 非零退出码降级为 `[警告]`。
 4. **Windows CJK 文件名兼容**：Windows 下若 `yt-dlp` 输出非 UTF-8 本地代码页字节（如 CP936/GBK），`downloader` 通过 `MultiByteToWideChar(CP_ACP)` 转为 UTF-8，确保 `os.Stat` 与 Win32 UTF-16 落盘文件名严格一致。
