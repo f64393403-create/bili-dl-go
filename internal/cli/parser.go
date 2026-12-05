@@ -2,8 +2,10 @@ package cli
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
+	"github.com/f64393403-create/bili-dl-go/internal/config"
 	"github.com/f64393403-create/bili-dl-go/internal/paths"
 )
 
@@ -12,6 +14,7 @@ import (
 type ParsedArgs struct {
 	Mode        *string
 	Insecure    *bool
+	Jobs        *int
 	NoColor     bool
 	UpdateDeps  bool
 	GUI         bool
@@ -29,14 +32,14 @@ type ParsedArgs struct {
 const helpEpilog = `examples:
   bili-dl https://www.bilibili.com/video/BV...     # video + audio (default)
   bili-dl -a https://www.bilibili.com/video/BV...  # audio only (M4A)
-  bili-dl --batch-file urls.txt                    # batch download
+  bili-dl -j 2 --batch-file urls.txt               # parallel batch download
   bili-dl                                          # interactive REPL
 
 report issues: https://github.com/f64393403-create/bili-dl-go/issues`
 
 // FormatHelp returns the full --help message matching clig.dev guidelines.
 func FormatHelp() string {
-	return fmt.Sprintf(`usage: bili-dl [-h] [--all | -v | -a] [-V] [-k] [--no-color] [--gui]
+	return fmt.Sprintf(`usage: bili-dl [-h] [--all | -v | -a] [-V] [-k] [-j N] [--no-color] [--gui]
                [--update-deps] [--proxy URL] [--cookie-dir DIR]
                [--output-dir DIR] [--audio-dir DIR] [--config FILE]
                [--batch-file FILE] [url]
@@ -53,6 +56,7 @@ options:
   -a, --audio        download audio only (M4A)
   -V, --version      show version and exit
   -k, --insecure     skip TLS certificate verification (special environments only)
+  -j, --jobs N       parallel batch download workers, 1-%d (default: %d)
   --no-color         disable colored output (also disabled by NO_COLOR env var or non-TTY)
   --gui              launch desktop Web UI window
   --update-deps      download or update managed yt-dlp and ffmpeg binaries
@@ -64,7 +68,7 @@ options:
   --batch-file FILE  download URLs listed in a text file (one URL per line, # comments)
 
 %s
-`, paths.ConfigDir(), paths.ConfigFilePath(), helpEpilog)
+`, config.MaxJobs, config.DefaultJobs, paths.ConfigDir(), paths.ConfigFilePath(), helpEpilog)
 }
 
 // ParseArgs parses argv using GNU/argparse rules (flags allowed before or after
@@ -182,6 +186,17 @@ func ParseArgs(argv []string) (ParsedArgs, error) {
 					return out, err
 				}
 				out.GUI = true
+			case "--jobs":
+				v, err := getVal()
+				if err != nil {
+					return out, err
+				}
+				n, err := strconv.Atoi(strings.TrimSpace(v))
+				if err != nil || n < 1 {
+					return out, fmt.Errorf("argument --jobs: invalid positive integer %q", v)
+				}
+				clamped := config.ClampJobs(n)
+				out.Jobs = &clamped
 			case "--proxy":
 				v, err := getVal()
 				if err != nil {
@@ -245,6 +260,24 @@ func ParseArgs(argv []string) (ParsedArgs, error) {
 			case 'k':
 				t := true
 				out.Insecure = &t
+			case 'j':
+				var valStr string
+				if j+1 < len(shorts) {
+					valStr = shorts[j+1:]
+					j = len(shorts)
+				} else {
+					var err error
+					valStr, err = nextVal(&i, "-j/--jobs")
+					if err != nil {
+						return out, err
+					}
+				}
+				n, err := strconv.Atoi(strings.TrimSpace(valStr))
+				if err != nil || n < 1 {
+					return out, fmt.Errorf("argument -j/--jobs: invalid positive integer %q", valStr)
+				}
+				clamped := config.ClampJobs(n)
+				out.Jobs = &clamped
 			default:
 				return out, fmt.Errorf("unrecognized arguments: -%c", shorts[j])
 			}

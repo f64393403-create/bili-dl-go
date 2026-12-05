@@ -192,6 +192,16 @@
         </div>
 
         <div class="form-group">
+          <label class="field-label" for="cfgJobs">批量并发下载数（jobs，1-4）</label>
+          <select id="cfgJobs" class="text-input">
+            <option value="1">1 — 顺序逐个下载（最稳妥）</option>
+            <option value="2">2 — 双线程并发（推荐批量加速）</option>
+            <option value="3">3 — 三线程并发</option>
+            <option value="4">4 — 四线程并发（上限，避免触发 B 站风控）</option>
+          </select>
+        </div>
+
+        <div class="form-group">
           <label class="field-label" for="cfgVideoDir">视频保存目录（video_dir）</label>
           <input type="text" id="cfgVideoDir" class="text-input" spellcheck="false" />
         </div>

@@ -38,6 +38,7 @@ type ValidationResult struct {
 // EnsureResult holds the outcome of the full validate -> import -> re-validate flow.
 type EnsureResult struct {
 	Ready    bool
+	Uname    string
 	Messages []config.Message
 }
 
@@ -200,13 +201,13 @@ func EnsureCookie(cookieDir string) EnsureResult {
 			res := Validate(cookieDir)
 			msgs = append(msgs, res.Messages...)
 			if res.Valid {
-				return EnsureResult{Ready: true, Messages: msgs}
+				return EnsureResult{Ready: true, Uname: res.Uname, Messages: msgs}
 			}
 		}
 	} else {
 		res := Validate(cookieDir)
 		if res.Valid {
-			return EnsureResult{Ready: true, Messages: res.Messages}
+			return EnsureResult{Ready: true, Uname: res.Uname, Messages: res.Messages}
 		}
 		msgs = append(msgs, res.Messages...)
 	}
@@ -224,5 +225,5 @@ func EnsureCookie(cookieDir string) EnsureResult {
 
 	res2 := Validate(cookieDir)
 	msgs = append(msgs, res2.Messages...)
-	return EnsureResult{Ready: res2.Valid, Messages: msgs}
+	return EnsureResult{Ready: res2.Valid, Uname: res2.Uname, Messages: msgs}
 }

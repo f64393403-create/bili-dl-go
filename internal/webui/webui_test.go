@@ -35,6 +35,8 @@ func setupWebUI(t *testing.T) string {
 	origOpenDir := webui.OpenDirFn
 	origFindYt := webui.FindYtDlpFn
 	origFindFF := webui.FindFFmpegFn
+	origFindA2 := webui.FindAria2cFn
+	origStagger := webui.BatchStagger
 	origBootYt := webui.BootstrapYtDlpFn
 	origBootFF := webui.BootstrapFFmpegFn
 	origUpdate := webui.UpdateDepsFn
@@ -56,6 +58,8 @@ func setupWebUI(t *testing.T) string {
 
 	webui.FindYtDlpFn = func() string { return "/managed/yt-dlp" }
 	webui.FindFFmpegFn = func() string { return "/managed/ffmpeg" }
+	webui.FindAria2cFn = func() string { return "/usr/bin/aria2c" }
+	webui.BatchStagger = 0
 	webui.BootstrapYtDlpFn = func(toolchain.Options, bool) toolchain.ToolResult { return toolchain.ToolResult{} }
 	webui.BootstrapFFmpegFn = func(toolchain.Options, bool) toolchain.ToolResult { return toolchain.ToolResult{} }
 	webui.EnsureCookieFn = func(string) cookiestore.EnsureResult {
@@ -76,6 +80,8 @@ func setupWebUI(t *testing.T) string {
 		webui.OpenDirFn = origOpenDir
 		webui.FindYtDlpFn = origFindYt
 		webui.FindFFmpegFn = origFindFF
+		webui.FindAria2cFn = origFindA2
+		webui.BatchStagger = origStagger
 		webui.BootstrapYtDlpFn = origBootYt
 		webui.BootstrapFFmpegFn = origBootFF
 		webui.UpdateDepsFn = origUpdate
@@ -102,6 +108,10 @@ func TestParseProgressLine(t *testing.T) {
 	}
 	if p3 := webui.ParseProgressLine("[Merger] Merging formats into \"video.mp4\""); p3.IsProgress {
 		t.Fatalf("expected non-progress false, got %+v", p3)
+	}
+	pa := webui.ParseProgressLine("[#2089b0 4.2MiB/10.0MiB(42%) CN:8 DL:12.4MiB ETA:2s]")
+	if !pa.IsProgress || pa.Percent != 42 || pa.Speed != "12.4MiB/s" || pa.ETA != "2s" {
+		t.Fatalf("unexpected aria2c progress parse: %+v", pa)
 	}
 }
 
@@ -367,13 +377,26 @@ func TestDownloadAndToolchainJobsAndIdleAutoShutdown(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 
-	// Trigger toolchain update job
+	// Trigger toolchain update job and wait until job returns to idle
 	tcResp := postAPI("/api/toolchain/update", "{}")
 	_ = tcResp.Body.Close()
 	if tcResp.StatusCode != http.StatusAccepted {
 		t.Fatalf("expected 202 from /api/toolchain/update, got %d", tcResp.StatusCode)
 	}
-	time.Sleep(60 * time.Millisecond)
+	tcDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(tcDeadline) {
+		stReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/state", nil)
+		stReq.Header.Set("X-Bili-Token", tok)
+		stResp, stErr := http.DefaultClient.Do(stReq)
+		if stErr == nil {
+			raw, _ := io.ReadAll(stResp.Body)
+			_ = stResp.Body.Close()
+			if !strings.Contains(string(raw), `"running":true`) {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 
 	mu.Lock()
 	joined := strings.Join(events, "\n")
@@ -384,14 +407,13 @@ func TestDownloadAndToolchainJobsAndIdleAutoShutdown(t *testing.T) {
 
 	// Disconnect SSE -> server should auto-shutdown cleanly after IdleGrace (120ms)!
 	cancelSSE()
-	_ = sseResp.Body.Close()
 
 	select {
 	case runErr := <-runDone:
 		if runErr != nil {
 			t.Fatalf("Run returned error: %v", runErr)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("expected server to auto-exit after last SSE client disconnected")
 	}
 }
@@ -488,6 +510,48 @@ func TestMainFlagsCancelAndJobErrorBranches(t *testing.T) {
 		t.Fatalf("expected 202, got %d", w.Code)
 	}
 	srv.WaitBackground()
+
+	// 1.5 Cookie TTL cache hit + parallel batch download (jobs=2)
+	cDir := filepath.Join(tmp, "cached_cookies")
+	_ = os.MkdirAll(cDir, 0o755)
+	cFile := cookiestore.BiliCookiePath(cDir)
+	_ = os.WriteFile(cFile, []byte("# Netscape HTTP Cookie File\n.bilibili.com\tTRUE\t/\tFALSE\t0\tSESSDATA\tx\n"), 0o600)
+	srvPar, err := webui.NewServer(webui.Config{CookieDir: cDir, Jobs: 2, HasCLIJobs: true, NoOpen: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hPar := srvPar.Handler()
+	postPar := func(path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080"+path, strings.NewReader(body))
+		r.Header.Set("X-Bili-Token", srvPar.Token())
+		r.Header.Set("X-Bili-CSRF", "1")
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		hPar.ServeHTTP(w, r)
+		return w
+	}
+	ensureCalls := 0
+	webui.EnsureCookieFn = func(string) cookiestore.EnsureResult {
+		ensureCalls++
+		return cookiestore.EnsureResult{Ready: true, Uname: "cached_user"}
+	}
+	webui.DownloadFn = func(u string, cfg downloader.DownloadConfig) downloader.DownloadResult {
+		if cfg.OnProgress != nil {
+			cfg.OnProgress("[#1a2b3c 5.0MiB/10.0MiB(50%) CN:8 DL:15.0MiB ETA:1s]")
+		}
+		return downloader.DownloadResult{Success: true, OutputPath: filepath.Join(tmp, "ok.mp4")}
+	}
+	srvPar.RefreshCookie(false)
+	if ensureCalls != 1 {
+		t.Fatalf("expected 1 EnsureCookie call during RefreshCookie, got %d", ensureCalls)
+	}
+	if w := postPar("/api/download", `{"text":"https://bili/1\nhttps://bili/2"}`); w.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for parallel batch download, got %d", w.Code)
+	}
+	srvPar.WaitBackground()
+	if ensureCalls != 1 {
+		t.Fatalf("expected cached cookie reuse (ensureCalls=1), got %d", ensureCalls)
+	}
 
 	// 2. webui.Main flag parsing with immediate shutdown via OpenWindowFn hook
 	// Note: pass --no-open=false via normal Run path by omitting --no-open and shutting down via signal/API

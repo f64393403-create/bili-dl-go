@@ -101,13 +101,31 @@ offline/WAF-limited).
   "https://www.bilibili.com/video/BV1xx411c7mD"
 ```
 
-### Batch Download
+### Batch Download & Parallel Acceleration
 
 Create a UTF-8 `.txt` list (one URL per line, `#` for comments) and run:
 
 ```bash
+# Sequential batch download (default: -j 1)
 <path/to/this/skill>/scripts/bili-dl-run.sh --batch-file urls.txt
+
+# Parallel batch download (1-4 workers; -j 2 or -j 3 recommended for playlists)
+<path/to/this/skill>/scripts/bili-dl-run.sh -j 2 --batch-file urls.txt
 ```
+
+### Transfer Speed & Optional `aria2c` Multi-Connection Acceleration
+
+- **Built-in acceleration (always active):** `bili-dl` runs `yt-dlp` in a
+  **single pass** (`--print-to-file`), fetches up to **4 concurrent fragments**,
+  and uses **64 KiB buffers + 10 MiB ranged HTTP chunks** (`--http-chunk-size 10M`)
+  to defeat Bilibili CDN mid-stream per-GET throttling.
+- **Optional `aria2c` turbo mode:** If `aria2c` is installed on `PATH` (and the
+  active proxy is not `socks5://`), `bili-dl` automatically enables
+  `--downloader aria2c` (`-x 8 -s 8 -k 1M --file-allocation=none`) to split
+  each DASH `.m4s` stream across **8 parallel HTTP Range connections**. To
+  maximize download speed on slow CDN routes, install `aria2` (`apt install aria2`
+  / `brew install aria2` / `winget install aria2.aria2`) and `bili-dl` will pick
+  it up automatically.
 
 ### Managed `yt-dlp` & `ffmpeg` Dependencies
 
@@ -143,7 +161,12 @@ Optional mirror overrides when GitHub Releases is slow or blocked:
 - **Explicit direct connection (`proxy = ""`):** Precedence is
   `CLI flags > config.toml > HTTPS_PROXY/HTTP_PROXY > defaults`. Setting
   `proxy = ""` in `config.toml` (or `--proxy ""`) intentionally blocks fallback
-  to environment proxy variables.
+  to environment proxy variables. Note that `socks5://` proxies automatically
+  bypass `aria2c` (which lacks SOCKS5 support) and use `yt-dlp`'s native ranged
+  downloader.
+- **Bounded concurrency (`-j 1..4` / `jobs = 1..4`):** Values above `4` are
+  automatically clamped to `4` with staggered worker startup to avoid triggering
+  Bilibili HTTP `412` anti-bot rate limits.
 - **Artifact-over-exit-code success:** `bili-dl` treats output file existence on
   disk as ground truth and downgrades non-zero `yt-dlp` exit codes to warnings.
 

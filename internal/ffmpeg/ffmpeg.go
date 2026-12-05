@@ -1,11 +1,10 @@
 // Package ffmpeg implements ffmpeg discovery and zero-loss audio (re)mux operations.
 //
-// Two operations, both with "-c:a copy" (no re-encode, no quality loss):
+// Two operations, both with "-c:a copy -movflags +faststart" (no re-encode, no quality loss):
 //   - RepairAudioContainer: remux an M4A into a standard ISOM container with
-//     "+faststart" (moov box moved to the front). Both the "a" mode and "all"
-//     mode's extracted audio pass through this for foobar2000 compatibility.
-//   - ExtractAudio: pull the first audio stream out of a downloaded MP4 into
-//     an M4A, then standardize the container via RepairAudioContainer.
+//     "+faststart" (moov box moved to the front) for "-a" direct audio downloads.
+//   - ExtractAudio: pull the first audio stream out of a downloaded MP4 directly
+//     into a "+faststart" ISOM M4A in a single ffmpeg pass for "all" mode.
 //
 // Pure logic — returns RepairResult / ExtractResult values and never calls ui
 // functions directly.
@@ -175,8 +174,8 @@ func RepairAudioContainer(audioPath, ffmpegBin string) RepairResult {
 	}
 }
 
-// ExtractAudio copies the first audio stream from videoPath into audioDir/<stem>.m4a,
-// then standardizes the container via RepairAudioContainer.
+// ExtractAudio copies the first audio stream from videoPath directly into a
+// faststart ISOM container at audioDir/<stem>.m4a in a single ffmpeg pass.
 func ExtractAudio(videoPath, audioDir, ffmpegBin string) ExtractResult {
 	if err := MkdirAllFn(audioDir, 0o755); err != nil {
 		return ExtractResult{
@@ -189,6 +188,7 @@ func ExtractAudio(videoPath, audioDir, ffmpegBin string) ExtractResult {
 
 	stem := fileStem(videoPath)
 	audioPath := filepath.Join(audioDir, stem+".m4a")
+	tempPath := filepath.Join(audioDir, fmt.Sprintf("_temp_%s_%s.m4a", stem, randomHex8()))
 
 	rc, stderr := RunFn([]string{
 		ffmpegBin,
@@ -200,18 +200,12 @@ func ExtractAudio(videoPath, audioDir, ffmpegBin string) ExtractResult {
 		"-vn",
 		"-c:a", "copy",
 		"-map_metadata", "0",
-		audioPath,
+		"-movflags", "+faststart",
+		tempPath,
 	})
 
 	if rc != 0 {
-		return ExtractResult{
-			Success: false,
-			Messages: []config.Message{
-				{Level: "error", Text: fmt.Sprintf("[失败] 音频提取失败%s", stderrDetail(stderr))},
-			},
-		}
-	}
-	if _, err := os.Stat(audioPath); err != nil {
+		_ = os.Remove(tempPath)
 		return ExtractResult{
 			Success: false,
 			Messages: []config.Message{
@@ -220,17 +214,33 @@ func ExtractAudio(videoPath, audioDir, ffmpegBin string) ExtractResult {
 		}
 	}
 
-	repair := RepairAudioContainer(audioPath, ffmpegBin)
-	msgs := append([]config.Message{{Level: "info", Text: fmt.Sprintf("[提取音频] %s", stem)}}, repair.Messages...)
-	if !repair.Success {
+	info, err := StatFn(tempPath)
+	if err != nil || info.Size() == 0 {
+		_ = os.Remove(tempPath)
 		return ExtractResult{
-			Success:  false,
-			Messages: msgs,
+			Success: false,
+			Messages: []config.Message{
+				{Level: "error", Text: fmt.Sprintf("[失败] 音频提取失败%s", stderrDetail(stderr))},
+			},
 		}
 	}
+
+	if err := RenameFn(tempPath, audioPath); err != nil {
+		_ = os.Remove(tempPath)
+		return ExtractResult{
+			Success: false,
+			Messages: []config.Message{
+				{Level: "error", Text: fmt.Sprintf("[失败] 音频提取失败（无法写入目标文件: %v）", err)},
+			},
+		}
+	}
+
 	return ExtractResult{
-		Success:   true,
-		Messages:  msgs,
+		Success: true,
+		Messages: []config.Message{
+			{Level: "info", Text: fmt.Sprintf("[提取音频] %s", stem)},
+			{Level: "ok", Text: fmt.Sprintf("[完成!] 容器已修复: %s", audioPath)},
+		},
 		AudioPath: audioPath,
 	}
 }

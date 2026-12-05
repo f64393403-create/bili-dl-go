@@ -1,13 +1,13 @@
-// Package downloader orchestrates two-phase yt-dlp downloads and audio post-processing.
+// Package downloader orchestrates single-pass yt-dlp downloads, transport
+// acceleration (concurrent fragments, ranged HTTP chunking, optional aria2c
+// multi-connection splitting), and audio post-processing.
 //
-// Common options are threaded explicitly via DownloadConfig so cookies/referer/proxy
-// cannot be silently dropped (see AGENTS.md §2.1).
-//
-// Two-phase download:
-//  1. "--print filename --skip-download" predicts the output file path.
-//  2. The real download streams yt-dlp's progress bar directly to the terminal,
-//     treating output file existence as ground truth and non-zero exit codes as
-//     advisory warnings (see AGENTS.md §2.11).
+// Single-pass download:
+//   - "--no-simulate --print-to-file before_dl:filename <tmp> --print-to-file after_move:filepath <tmp>"
+//     captures the exact final output path in a single yt-dlp invocation without
+//     redundant webpage/WBI/playurl round-trips or PyInstaller cold starts.
+//   - Output file existence on disk remains ground truth; non-zero yt-dlp exit
+//     codes are downgraded to advisory warnings when the artifact exists.
 //
 // Pure logic — returns DownloadResult values and never calls ui functions directly.
 package downloader
@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/f64393403-create/bili-dl-go/internal/config"
@@ -48,6 +49,7 @@ type DownloadConfig struct {
 	Insecure   bool
 	YtDlp      string
 	FFmpegBin  string
+	UseAria2c  bool
 	Referer    string
 	Context    context.Context
 	OnProgress func(line string)
@@ -69,6 +71,16 @@ func FindYtDlp() string {
 	return p
 }
 
+// FindAria2c locates aria2c on PATH for multi-connection Range acceleration,
+// returning "" if not installed.
+func FindAria2c() string {
+	p, err := LookPathFn("aria2c")
+	if err != nil {
+		return ""
+	}
+	return p
+}
+
 func templateFor(mode, videoDir, audioDir string) string {
 	if mode == "a" {
 		return filepath.Join(audioDir, "%(title)s.%(ext)s")
@@ -83,7 +95,14 @@ func formatFor(mode string) string {
 	return config.FmtAV
 }
 
-// CommonArgs builds the yt-dlp arguments shared by Phase 1 (predict) and Phase 2 (download).
+func isSOCKSProxy(proxy string) bool {
+	p := strings.ToLower(strings.TrimSpace(proxy))
+	return strings.HasPrefix(p, "socks")
+}
+
+// CommonArgs builds the yt-dlp arguments including Bilibili headers, cookies,
+// concurrent fragment fetching, and either aria2c multi-connection splitting
+// (for non-SOCKS proxies) or ranged HTTP chunking.
 func CommonArgs(cfg DownloadConfig) []string {
 	referer := cfg.Referer
 	if referer == "" {
@@ -92,8 +111,21 @@ func CommonArgs(cfg DownloadConfig) []string {
 	args := []string{
 		"--no-playlist",
 		"--retries", "10",
+		"--fragment-retries", "10",
+		"--concurrent-fragments", strconv.Itoa(config.ConcurrentFragments),
 		"--cookies", cfg.CookiePath,
 		"--add-header", "Referer:" + referer,
+	}
+	if cfg.UseAria2c && !isSOCKSProxy(cfg.Proxy) {
+		args = append(args,
+			"--downloader", "aria2c",
+			"--downloader-args", config.Aria2cDownloaderArgs,
+		)
+	} else {
+		args = append(args,
+			"--buffer-size", config.HTTPBufferSize,
+			"--http-chunk-size", config.HTTPChunkSize,
+		)
 	}
 	if cfg.FFmpegBin != "" {
 		args = append(args, "--ffmpeg-location", cfg.FFmpegBin)
@@ -223,7 +255,8 @@ func lastNonEmptyLine(s string) string {
 	return ""
 }
 
-// Download executes a two-phase download for url and performs audio post-processing.
+// Download executes a single-pass yt-dlp download for url (recording the exact
+// output path via --print-to-file) and performs zero-loss audio post-processing.
 func Download(url string, cfg DownloadConfig) DownloadResult {
 	ytdlp := cfg.YtDlp
 	if ytdlp == "" {
@@ -238,6 +271,22 @@ func Download(url string, cfg DownloadConfig) DownloadResult {
 		}
 	}
 
+	tmpFile, err := os.CreateTemp("", "bili-dl-path-*.txt")
+	if err != nil {
+		return DownloadResult{
+			Success: false,
+			Messages: []config.Message{
+				{Level: "error", Text: fmt.Sprintf("[错误] 无法创建临时路径记录文件: %v", err)},
+			},
+		}
+	}
+	pathFile := tmpFile.Name()
+	_ = tmpFile.Close()
+	defer func() { _ = os.Remove(pathFile) }()
+
+	// Escape % -> %% so yt-dlp does not evaluate output templates in the temp path.
+	escapedPathFile := strings.ReplaceAll(pathFile, "%", "%%")
+
 	common := CommonArgs(cfg)
 	tmpl := templateFor(cfg.Mode, cfg.VideoDir, cfg.AudioDir)
 	fmtSpec := formatFor(cfg.Mode)
@@ -246,19 +295,55 @@ func Download(url string, cfg DownloadConfig) DownloadResult {
 		merge = []string{"--merge-output-format", "mp4"}
 	}
 
-	// Phase 1: predict output path (no download).
-	p1Args := []string{ytdlp}
-	p1Args = append(p1Args, common...)
-	p1Args = append(p1Args, "--print", "filename", "--skip-download", "-f", fmtSpec)
-	p1Args = append(p1Args, merge...)
-	p1Args = append(p1Args, "-o", tmpl, url)
+	dlArgs := []string{ytdlp}
+	dlArgs = append(dlArgs, common...)
+	dlArgs = append(dlArgs,
+		"--no-simulate",
+		"--print-to-file", "before_dl:filename", escapedPathFile,
+		"--print-to-file", "after_move:filepath", escapedPathFile,
+	)
+	if cfg.OnProgress != nil {
+		dlArgs = append(dlArgs, "--newline", "--progress")
+	}
+	dlArgs = append(dlArgs, "-f", fmtSpec)
+	dlArgs = append(dlArgs, merge...)
+	dlArgs = append(dlArgs, "-o", tmpl, url)
 
-	p1RC, p1Out, p1Err := RunCaptureFn(p1Args)
-	outPath := strings.TrimSpace(p1Out)
+	var rc int
+	var lastLine, lastErrLine string
+	if cfg.OnProgress != nil {
+		rc = RunStreamFn(cfg.Context, dlArgs, func(line string) {
+			lastLine = line
+			if strings.Contains(line, "ERROR:") {
+				lastErrLine = line
+			}
+			cfg.OnProgress(line)
+		})
+	} else {
+		rc = RunInheritFn(dlArgs)
+	}
+
+	if cfg.Context != nil && cfg.Context.Err() != nil {
+		return DownloadResult{
+			Success: false,
+			Messages: []config.Message{
+				{Level: "warn", Text: "[已取消] 下载任务已中止"},
+			},
+		}
+	}
+
+	var outPath string
+	if rawPathBytes, readErr := os.ReadFile(pathFile); readErr == nil && len(rawPathBytes) > 0 {
+		outPath = lastNonEmptyLine(decodeHostBytes(rawPathBytes))
+	}
+
 	if outPath == "" {
-		hint := lastNonEmptyLine(p1Err)
+		hint := lastErrLine
 		if hint == "" {
-			hint = "yt-dlp 未能获取视频信息"
+			hint = lastLine
+		}
+		if hint == "" {
+			hint = "请查看上方 yt-dlp 输出获取详细错误信息"
 		}
 		return DownloadResult{
 			Success: false,
@@ -268,38 +353,6 @@ func Download(url string, cfg DownloadConfig) DownloadResult {
 		}
 	}
 
-	var predictWarn []config.Message
-	if p1RC != 0 {
-		predictWarn = append(predictWarn, config.Message{
-			Level: "warn",
-			Text:  fmt.Sprintf("[警告] yt-dlp 退出码 %d（predict 非零，但路径已获取）", p1RC),
-		})
-	}
-
-	// Phase 2: real download (inherit stdio in CLI mode; stream progress lines in GUI mode).
-	p2Args := []string{ytdlp}
-	p2Args = append(p2Args, common...)
-	if cfg.OnProgress != nil {
-		p2Args = append(p2Args, "--newline", "--progress")
-	}
-	p2Args = append(p2Args, "-f", fmtSpec)
-	p2Args = append(p2Args, merge...)
-	p2Args = append(p2Args, "-o", tmpl, url)
-
-	var p2RC int
-	if cfg.OnProgress != nil {
-		p2RC = RunStreamFn(cfg.Context, p2Args, cfg.OnProgress)
-	} else {
-		p2RC = RunInheritFn(p2Args)
-	}
-	if cfg.Context != nil && cfg.Context.Err() != nil {
-		return DownloadResult{
-			Success: false,
-			Messages: []config.Message{
-				{Level: "warn", Text: "[已取消] 下载任务已中止"},
-			},
-		}
-	}
 	if _, err := os.Stat(outPath); err != nil {
 		return DownloadResult{
 			Success: false,
@@ -311,12 +364,12 @@ func Download(url string, cfg DownloadConfig) DownloadResult {
 
 	// Post-processing.
 	if cfg.Mode == "a" {
-		msgs := append([]config.Message{}, predictWarn...)
+		var msgs []config.Message
 		msgs = append(msgs, config.Message{Level: "ok", Text: fmt.Sprintf("[完成!] 音频: %s", outPath)})
-		if p2RC != 0 {
+		if rc != 0 {
 			msgs = append(msgs, config.Message{
 				Level: "warn",
-				Text:  fmt.Sprintf("[警告] yt-dlp 退出码 %d（非零，但文件已生成）", p2RC),
+				Text:  fmt.Sprintf("[警告] yt-dlp 退出码 %d（非零，但文件已生成）", rc),
 			})
 		}
 		if cfg.FFmpegBin != "" {
@@ -329,12 +382,12 @@ func Download(url string, cfg DownloadConfig) DownloadResult {
 	}
 
 	// Mode "all" or "v" — video path.
-	videoMsgs := append([]config.Message{}, predictWarn...)
+	var videoMsgs []config.Message
 	videoMsgs = append(videoMsgs, config.Message{Level: "ok", Text: fmt.Sprintf("[完成!] 视频: %s", outPath)})
-	if p2RC != 0 {
+	if rc != 0 {
 		videoMsgs = append(videoMsgs, config.Message{
 			Level: "warn",
-			Text:  fmt.Sprintf("[警告] yt-dlp 退出码 %d（非零，但文件已生成）", p2RC),
+			Text:  fmt.Sprintf("[警告] yt-dlp 退出码 %d（非零，但文件已生成）", rc),
 		})
 	}
 	if cfg.Mode == "all" && cfg.FFmpegBin != "" {

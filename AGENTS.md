@@ -23,8 +23,8 @@ bili_dl_go/
 │   ├── cookiesource/                 # Cookie 源自动发现、过滤与文本直导（纯逻辑，无 ui）
 │   ├── cookiestore/                  # Cookie 校验、nav 在线探测与 EnsureCookie 编排（纯逻辑，无 ui）
 │   ├── toolchain/                    # yt-dlp / ffmpeg 自动发现、首次按需下载与 SHA-256 校验（纯逻辑，无 ui）
-│   ├── ffmpeg/                       # 零损失音频提取与 +faststart 容器重封装（纯逻辑，无 ui）
-│   ├── downloader/                   # yt-dlp 两阶段下载、流式进度回调与 Windows CP_ACP 解码（纯逻辑，无 ui）
+│   ├── ffmpeg/                       # 单趟零损失音频提取与 +faststart 容器重封装（纯逻辑，无 ui）
+│   ├── downloader/                   # yt-dlp 单趟下载、分块/aria2c 加速、流式进度与 CP_ACP 解码（纯逻辑，无 ui）
 │   ├── ui/                           # stderr ANSI 彩色输出、NO_COLOR/TERM=dumb、Windows VT（仅被 cli 调用）
 │   ├── webui/                        # 嵌入式桌面 Web UI 服务、SSE 实时进度与 Edge/Chrome App 启动器（无 ui 依赖）
 │   └── cli/                          # CLI 展示与控制层：参数解析、配置合并、批量下载、REPL、--gui
@@ -36,8 +36,8 @@ bili_dl_go/
 ## 3. 核心工程不变量
 
 1. **Cookie 隐私不变量**：同时支持 7 列 Netscape 格式与浏览器请求头 `key=value; ...` 格式（自动标准化为 Netscape 格式供 `yt-dlp` 消费）；7 列 Netscape 行按第 1 列域名精确匹配 `bilibili`，请求头行按 B 站特征 Cookie 名精确识别（杜绝其他站点因 value 含 `bilibili` 字样或非 B 站请求头泄漏），落盘前自动备份旧 `cookies_bilibili.txt`。
-2. **foobar2000 音频容器标准化**：`a` 模式直下音频与 `all` 模式从视频抽流音频**两条路径**均经过 `ffmpeg.RepairAudioContainer`（`-c:a copy -movflags +faststart` + UUID 临时文件 + 0.5 体积比阈值）。
-3. **产物优先于退出码**：Phase 1 与 Phase 2 均以实际产出（预测路径非空 / 目标文件存在）作为成功判据，`yt-dlp` 非零退出码降级为 `[警告]`。
+2. **foobar2000 音频容器标准化**：`a` 模式直下音频经 `ffmpeg.RepairAudioContainer`（`-c:a copy -movflags +faststart` + 临时文件 + 0.5 体积比阈值），`all` 模式经 `ffmpeg.ExtractAudio` 单趟直接输出 `-c:a copy -movflags +faststart`（临时文件原子替换，省去二次重封装）。
+3. **产物优先与单趟下载**：`downloader` 通过 `--no-simulate --print-to-file` 单趟完成解析、下载/合并与路径捕获（消除双次进程冷启动与双倍 API 请求），自动启用并发分片与 10 MiB 分块或 `aria2c` 多连接加速（SOCKS 代理自动回退原生分块），并以落盘文件存在作为成功判据、`yt-dlp` 非零退出码降级为 `[警告]`。
 4. **Windows CJK 文件名兼容**：Windows 下若 `yt-dlp` 输出非 UTF-8 本地代码页字节（如 CP936/GBK），`downloader` 通过 `MultiByteToWideChar(CP_ACP)` 转为 UTF-8，确保 `os.Stat` 与 Win32 UTF-16 落盘文件名严格一致。
 5. **配置优先级**：`CLI 旗帜 > config.toml > 环境变量 (HTTPS_PROXY/HTTP_PROXY) > 默认值`；`config.toml` 中 `proxy = ""` 显式保留空串并阻断环境变量回退。
 6. **托管工具链安全与 `--ffmpeg-location` 透传**：`toolchain` 下载的 `yt-dlp` 严格核对上游 `SHA2-256SUMS`，`ffmpeg` 核对固定版本 `.gz` 的 SHA-256 并流式解压、原子替换；当解析到 `ffmpeg` 路径时，`downloader.CommonArgs` 显式传递 `--ffmpeg-location` 确保 `yt-dlp` 合并 DASH 音视频流也能使用托管二进制。

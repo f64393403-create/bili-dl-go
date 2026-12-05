@@ -18,6 +18,9 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/f64393403-create/bili-dl-go/internal/config"
 	"github.com/f64393403-create/bili-dl-go/internal/cookiestore"
@@ -34,6 +37,7 @@ var (
 	Stdout            io.Writer = os.Stdout
 	FindYtDlpFn                 = toolchain.FindYtDlp
 	FindFFmpegFn                = toolchain.FindFFmpeg
+	FindAria2cFn                = downloader.FindAria2c
 	BootstrapYtDlpFn            = toolchain.BootstrapYtDlp
 	BootstrapFFmpegFn           = toolchain.BootstrapFFmpeg
 	UpdateDepsFn                = toolchain.UpdateAll
@@ -48,7 +52,10 @@ var (
 	PrepareCookieFn             = PrepareCookie
 	RunOnceFn                   = RunOnce
 	MainImplFn                  = mainImpl
+	BatchStagger                = 150 * time.Millisecond
 )
+
+var emitMu sync.Mutex
 
 func defaultIsStdinTTY() bool {
 	f, ok := ui.Stdin.(*os.File)
@@ -71,6 +78,8 @@ var emitters = map[string]func(string){
 
 // Emit prints structured messages from domain modules through the matching ui function.
 func Emit(messages []config.Message) {
+	emitMu.Lock()
+	defer emitMu.Unlock()
 	for _, m := range messages {
 		fn, ok := emitters[m.Level]
 		if !ok {
@@ -85,6 +94,7 @@ type Options struct {
 	Mode      string
 	Proxy     string
 	Insecure  bool
+	Jobs      int
 	CookieDir string
 	VideoDir  string
 	AudioDir  string
@@ -146,6 +156,13 @@ func MergeSettings(args ParsedArgs, cfg settings.Settings) Options {
 		insecure = *cfg.Insecure
 	}
 
+	jobs := config.DefaultJobs
+	if args.Jobs != nil {
+		jobs = config.ClampJobs(*args.Jobs)
+	} else if cfg.Jobs != nil {
+		jobs = config.ClampJobs(*cfg.Jobs)
+	}
+
 	cookieDir := args.CookieDir
 	if cookieDir == "" && cfg.CookieDir != nil {
 		cookieDir = *cfg.CookieDir
@@ -163,6 +180,7 @@ func MergeSettings(args ParsedArgs, cfg settings.Settings) Options {
 		Mode:      mode,
 		Proxy:     proxy,
 		Insecure:  insecure,
+		Jobs:      jobs,
 		CookieDir: cookieDir,
 		VideoDir:  videoDir,
 		AudioDir:  audioDir,
@@ -227,27 +245,84 @@ func RunOnce(opts Options, url, ytdlp, ffmpegBin string) bool {
 		Insecure:   opts.Insecure,
 		YtDlp:      ytdlp,
 		FFmpegBin:  ffmpegBin,
+		UseAria2c:  FindAria2cFn() != "",
+	}
+	if opts.Jobs > 1 {
+		// Suppress interleaved raw progress bars across concurrent workers.
+		cfg.OnProgress = func(string) {}
 	}
 	res := DownloadFn(url, cfg)
 	Emit(res.Messages)
 	return res.Success
 }
 
-// BatchDownload downloads multiple URLs sequentially, returning 0 if all succeed or 1 if any fail.
+// BatchDownload downloads multiple URLs (sequentially when Jobs <= 1, or across a
+// bounded worker pool when Jobs > 1), returning 0 if all succeed or 1 if any fail.
 func BatchDownload(opts Options, urls []string, ytdlp, ffmpegBin string) int {
 	total := len(urls)
-	ui.Info(fmt.Sprintf("[批量] 共 %d 个链接", total))
-	failures := 0
-	for i, url := range urls {
-		fmt.Fprintln(ui.Stderr)
-		ui.Info(fmt.Sprintf("[批量] (%d/%d) %s", i+1, total, url))
-		if !RunOnceFn(opts, url, ytdlp, ffmpegBin) {
-			failures++
-		}
+	workers := config.ClampJobs(opts.Jobs)
+	if workers > total {
+		workers = total
 	}
+	if workers <= 1 {
+		ui.Info(fmt.Sprintf("[批量] 共 %d 个链接", total))
+		failures := 0
+		for i, url := range urls {
+			fmt.Fprintln(ui.Stderr)
+			ui.Info(fmt.Sprintf("[批量] (%d/%d) %s", i+1, total, url))
+			if !RunOnceFn(opts, url, ytdlp, ffmpegBin) {
+				failures++
+			}
+		}
+		fmt.Fprintln(ui.Stderr)
+		if failures > 0 {
+			ui.Warn(fmt.Sprintf("[批量] 完成: %d 成功, %d 失败", total-failures, failures))
+			return 1
+		}
+		ui.Ok(fmt.Sprintf("[批量] 全部完成: %d 个链接", total))
+		return 0
+	}
+
+	ui.Info(fmt.Sprintf("[批量] 共 %d 个链接 (并发: %d)", total, workers))
+	type batchTask struct {
+		idx int
+		url string
+	}
+	taskCh := make(chan batchTask, total)
+	for i, u := range urls {
+		taskCh <- batchTask{idx: i + 1, url: u}
+	}
+	close(taskCh)
+
+	var failures atomic.Int32
+	var wg sync.WaitGroup
+	workerOpts := opts
+	workerOpts.Jobs = workers
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		stagger := time.Duration(w) * BatchStagger
+		go func(delay time.Duration) {
+			defer wg.Done()
+			if delay > 0 {
+				time.Sleep(delay)
+			}
+			for task := range taskCh {
+				Emit([]config.Message{
+					{Level: "info", Text: fmt.Sprintf("[批量] (%d/%d) %s", task.idx, total, task.url)},
+				})
+				if !RunOnceFn(workerOpts, task.url, ytdlp, ffmpegBin) {
+					failures.Add(1)
+				}
+			}
+		}(stagger)
+	}
+	wg.Wait()
+
 	fmt.Fprintln(ui.Stderr)
-	if failures > 0 {
-		ui.Warn(fmt.Sprintf("[批量] 完成: %d 成功, %d 失败", total-failures, failures))
+	failCount := int(failures.Load())
+	if failCount > 0 {
+		ui.Warn(fmt.Sprintf("[批量] 完成: %d 成功, %d 失败", total-failCount, failCount))
 		return 1
 	}
 	ui.Ok(fmt.Sprintf("[批量] 全部完成: %d 个链接", total))
@@ -332,6 +407,8 @@ func mainImpl(argv []string) int {
 		if err := RunWebUIFn(webui.Config{
 			ConfigPath:     args.Config,
 			Mode:           opts.Mode,
+			Jobs:           opts.Jobs,
+			HasCLIJobs:     args.Jobs != nil,
 			Proxy:          opts.Proxy,
 			HasCLIProxy:    args.Proxy != nil,
 			Insecure:       opts.Insecure,

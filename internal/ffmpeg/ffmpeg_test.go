@@ -164,40 +164,45 @@ func TestExtractAudioAllBranches(t *testing.T) {
 		t.Fatalf("expected extract failure with stderr, got %+v", resFail)
 	}
 
-	// 3. rc=0 but audio file not created
+	// 3. rc=0 but temp audio file not created or 0-byte
 	ffmpeg.RunFn = func([]string) (int, string) { return 0, "" }
 	if resNoFile := ffmpeg.ExtractAudio(video, audioDir, "ffmpeg"); resNoFile.Success {
 		t.Fatal("expected failure when output audio file not created")
 	}
+	ffmpeg.RunFn = func(args []string) (int, string) {
+		_ = os.WriteFile(args[len(args)-1], nil, 0o644)
+		return 0, ""
+	}
+	if resEmpty := ffmpeg.ExtractAudio(video, audioDir, "ffmpeg"); resEmpty.Success {
+		t.Fatal("expected failure when extracted temp audio is 0 bytes")
+	}
 
-	// 4. Extract succeeds + repair fails
+	// 4. Single-pass extract succeeds, rename fails -> temp file cleaned up
+	ffmpeg.RunFn = func(args []string) (int, string) {
+		_ = os.WriteFile(args[len(args)-1], bytes.Repeat([]byte{1}, 1000), 0o644)
+		return 0, ""
+	}
+	ffmpeg.RenameFn = func(string, string) error { return errors.New("rename failed") }
+	if resRenFail := ffmpeg.ExtractAudio(video, audioDir, "ffmpeg"); resRenFail.Success || !containsMsg(resRenFail.Messages, "无法写入目标文件") {
+		t.Fatalf("expected rename failure in ExtractAudio, got %+v", resRenFail)
+	}
+	ffmpeg.RenameFn = os.Rename
+
+	// 5. Single-pass extract + faststart succeeds in 1 ffmpeg call
 	calls := 0
-	ffmpeg.RunFn = func([]string) (int, string) {
-		calls++
-		if calls == 1 {
-			_ = os.WriteFile(audioPath, bytes.Repeat([]byte{0}, 1000), 0o644)
-			return 0, ""
-		}
-		return 1, "Repair failed"
-	}
-	if resRepFail := ffmpeg.ExtractAudio(video, audioDir, "ffmpeg"); resRepFail.Success {
-		t.Fatal("expected failure when repair step fails")
-	}
-
-	// 5. Extract succeeds + repair succeeds
-	calls = 0
+	var gotArgs []string
 	ffmpeg.RunFn = func(args []string) (int, string) {
 		calls++
-		if calls == 1 {
-			_ = os.WriteFile(audioPath, bytes.Repeat([]byte{0}, 1000), 0o644)
-		} else if calls == 2 {
-			_ = os.WriteFile(args[len(args)-1], bytes.Repeat([]byte{0}, 800), 0o644)
-		}
+		gotArgs = append([]string{}, args...)
+		_ = os.WriteFile(args[len(args)-1], bytes.Repeat([]byte{1}, 1000), 0o644)
 		return 0, ""
 	}
 	resOK := ffmpeg.ExtractAudio(video, audioDir, "ffmpeg")
-	if !resOK.Success || resOK.AudioPath != audioPath || calls != 2 {
-		t.Fatalf("expected 2-step success, got calls=%d res=%+v", calls, resOK)
+	if !resOK.Success || resOK.AudioPath != audioPath || calls != 1 {
+		t.Fatalf("expected single-pass success (calls=1), got calls=%d res=%+v", calls, resOK)
+	}
+	if !strings.Contains(strings.Join(gotArgs, " "), "+faststart") {
+		t.Fatalf("expected +faststart in single-pass ExtractAudio args: %v", gotArgs)
 	}
 }
 

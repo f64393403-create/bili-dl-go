@@ -179,6 +179,7 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 	mode := "a"
 	proxy := ""
 	insecure := true
+	jobs := 99 // clamped to config.MaxJobs on save & load
 	vDir := `C:\Users\alice\Videos\bilibili`
 	aDir := "/tmp/audio"
 	cDir := "/tmp/cookies"
@@ -187,6 +188,7 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 		Mode:      &mode,
 		Proxy:     &proxy,
 		Insecure:  &insecure,
+		Jobs:      &jobs,
 		VideoDir:  &vDir,
 		AudioDir:  &aDir,
 		CookieDir: &cDir,
@@ -200,6 +202,9 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 	}
 	if out.Mode == nil || *out.Mode != "a" || out.Proxy == nil || *out.Proxy != "" || out.Insecure == nil || !*out.Insecure {
 		t.Fatalf("scalar round-trip mismatch: %+v", out)
+	}
+	if out.Jobs == nil || *out.Jobs != 4 {
+		t.Fatalf("expected clamped jobs=4, got %v", out.Jobs)
 	}
 	if out.VideoDir == nil || *out.VideoDir != vDir || out.AudioDir == nil || *out.AudioDir != aDir || out.CookieDir == nil || *out.CookieDir != cDir {
 		t.Fatalf("dir round-trip mismatch: %+v", out)

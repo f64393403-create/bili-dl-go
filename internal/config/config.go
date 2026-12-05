@@ -32,8 +32,20 @@ const (
 	FmtAV    = "b/bv+ba/b"
 	FmtAudio = "ba[ext=m4a]/ba"
 
+	// Transfer & batch concurrency tuning parameters.
+	ConcurrentFragments  = 4
+	HTTPBufferSize       = "64K"
+	HTTPChunkSize        = "10M"
+	Aria2cDownloaderArgs = "aria2c:-x 8 -s 8 -k 1M --file-allocation=none --summary-interval=1"
+	DefaultJobs          = 1
+	MaxJobs              = 4
+
 	// NavTimeout is the HTTP timeout for the nav validity probe.
 	NavTimeout = 5 * time.Second
+
+	// CookieReuseTTL is how long a verified Cookie status is reused before re-probing
+	// when the underlying cookies_bilibili.txt file has not changed on disk.
+	CookieReuseTTL = 5 * time.Minute
 
 	// RepairMinSizeRatio is the minimum ratio of (new size / original size) for
 	// a remuxed audio file to be considered valid (guards against truncated output).
@@ -64,6 +76,17 @@ func IsValidMode(mode string) bool {
 		}
 	}
 	return false
+}
+
+// ClampJobs constrains a batch worker count to [1, MaxJobs].
+func ClampJobs(jobs int) int {
+	if jobs < 1 {
+		return DefaultJobs
+	}
+	if jobs > MaxJobs {
+		return MaxJobs
+	}
+	return jobs
 }
 
 // Message is a structured (level, text) pair returned by logic packages so they

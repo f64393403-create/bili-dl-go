@@ -41,6 +41,21 @@ func hasSubMsg(msgs []config.Message, sub string) bool {
 	return false
 }
 
+// writePrintedPath finds the --print-to-file target in yt-dlp args and appends path.
+func writePrintedPath(args []string, outPath string) {
+	for i := 0; i < len(args)-2; i++ {
+		if args[i] == "--print-to-file" {
+			target := strings.ReplaceAll(args[i+2], "%%", "%")
+			f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+			if err == nil {
+				_, _ = f.WriteString(outPath + "\n")
+				_ = f.Close()
+			}
+			return
+		}
+	}
+}
+
 func TestCommonArgsThreading(t *testing.T) {
 	tmp := t.TempDir()
 	cfg := downloader.DownloadConfig{
@@ -50,8 +65,11 @@ func TestCommonArgsThreading(t *testing.T) {
 		CookiePath: filepath.Join(tmp, "cookies.txt"),
 	}
 	args := downloader.CommonArgs(cfg)
-	if !slices.Contains(args, "--no-playlist") || !slices.Contains(args, "--retries") {
+	if !slices.Contains(args, "--no-playlist") || !slices.Contains(args, "--retries") || !slices.Contains(args, "--concurrent-fragments") {
 		t.Fatalf("missing base args: %v", args)
+	}
+	if !slices.Contains(args, "--http-chunk-size") || !slices.Contains(args, "--buffer-size") {
+		t.Fatalf("missing native chunking args: %v", args)
 	}
 	cIdx := slices.Index(args, "--cookies")
 	if cIdx == -1 || args[cIdx+1] != cfg.CookiePath {
@@ -61,13 +79,14 @@ func TestCommonArgsThreading(t *testing.T) {
 	if hIdx == -1 || args[hIdx+1] != "Referer:"+config.Referer {
 		t.Fatalf("referer header mismatch: %v", args)
 	}
-	if slices.Contains(args, "--proxy") || slices.Contains(args, "--no-check-certificate") || slices.Contains(args, "--ffmpeg-location") {
-		t.Fatalf("unexpected proxy/insecure/ffmpeg flags: %v", args)
+	if slices.Contains(args, "--proxy") || slices.Contains(args, "--no-check-certificate") || slices.Contains(args, "--ffmpeg-location") || slices.Contains(args, "--downloader") {
+		t.Fatalf("unexpected proxy/insecure/ffmpeg/aria2c flags: %v", args)
 	}
 
 	cfg.Proxy = "http://127.0.0.1:7890"
 	cfg.Insecure = true
 	cfg.FFmpegBin = "/managed/bin/ffmpeg"
+	cfg.UseAria2c = true
 	args2 := downloader.CommonArgs(cfg)
 	pIdx := slices.Index(args2, "--proxy")
 	if pIdx == -1 || args2[pIdx+1] != "http://127.0.0.1:7890" {
@@ -77,12 +96,23 @@ func TestCommonArgsThreading(t *testing.T) {
 	if fIdx == -1 || args2[fIdx+1] != "/managed/bin/ffmpeg" {
 		t.Fatalf("ffmpeg-location missing: %v", args2)
 	}
+	dIdx := slices.Index(args2, "--downloader")
+	if dIdx == -1 || args2[dIdx+1] != "aria2c" || slices.Contains(args2, "--http-chunk-size") {
+		t.Fatalf("expected aria2c downloader without --http-chunk-size: %v", args2)
+	}
 	if !slices.Contains(args2, "--no-check-certificate") {
 		t.Fatalf("insecure flag missing: %v", args2)
 	}
+
+	// SOCKS proxy automatically disables aria2c (which lacks SOCKS5 support) in favor of native chunking
+	cfg.Proxy = "socks5://127.0.0.1:1080"
+	argsSocks := downloader.CommonArgs(cfg)
+	if slices.Contains(argsSocks, "--downloader") || !slices.Contains(argsSocks, "--http-chunk-size") {
+		t.Fatalf("expected SOCKS proxy to bypass aria2c and use native chunking: %v", argsSocks)
+	}
 }
 
-func TestDownloadNoYtDlpAndPhaseFailures(t *testing.T) {
+func TestDownloadNoYtDlpAndSinglePassFailures(t *testing.T) {
 	resetDownloaderHooks(t)
 	tmp := t.TempDir()
 
@@ -93,9 +123,11 @@ func TestDownloadNoYtDlpAndPhaseFailures(t *testing.T) {
 		t.Fatalf("expected missing yt-dlp error, got %+v", res)
 	}
 
-	// 2. Phase 1 fails with stderr hint
-	downloader.RunCaptureFn = func([]string) (int, string, string) {
-		return 1, "", "line1\nERROR: Video unavailable\n"
+	// 2. Metadata extraction fails (nothing written to --print-to-file) with streamed ERROR hint
+	downloader.RunStreamFn = func(_ context.Context, _ []string, onLine func(string)) int {
+		onLine("WARNING: something minor")
+		onLine("ERROR: Video unavailable")
+		return 1
 	}
 	cfg := downloader.DownloadConfig{
 		Mode:       "all",
@@ -103,21 +135,23 @@ func TestDownloadNoYtDlpAndPhaseFailures(t *testing.T) {
 		AudioDir:   filepath.Join(tmp, "a"),
 		CookiePath: filepath.Join(tmp, "c.txt"),
 		YtDlp:      "yt-dlp",
+		OnProgress: func(string) {},
 	}
-	resP1 := downloader.Download("https://bilibili.com/video/BV1", cfg)
-	if resP1.Success || !hasSubMsg(resP1.Messages, "Video unavailable") {
-		t.Fatalf("expected Phase 1 failure with stderr hint, got %+v", resP1)
+	resInfoFail := downloader.Download("https://bilibili.com/video/BV1", cfg)
+	if resInfoFail.Success || !hasSubMsg(resInfoFail.Messages, "Video unavailable") {
+		t.Fatalf("expected info failure with ERROR hint, got %+v", resInfoFail)
 	}
 
-	// 3. Phase 2 fails (file not created)
+	// 3. before_dl wrote predicted path, but download aborted before file was created
 	outFile := filepath.Join(tmp, "v", "title.mp4")
-	downloader.RunCaptureFn = func([]string) (int, string, string) {
-		return 0, outFile + "\n", ""
+	downloader.RunInheritFn = func(args []string) int {
+		writePrintedPath(args, outFile)
+		return 1
 	}
-	downloader.RunInheritFn = func([]string) int { return 1 }
+	cfg.OnProgress = nil
 	cfg.Mode = "v"
-	if resP2 := downloader.Download("https://bilibili.com/video/BV1", cfg); resP2.Success {
-		t.Fatal("expected Phase 2 failure when output file does not exist")
+	if resP2 := downloader.Download("https://bilibili.com/video/BV1", cfg); resP2.Success || !hasSubMsg(resP2.Messages, "下载未完成") {
+		t.Fatalf("expected failure when output file does not exist, got %+v", resP2)
 	}
 }
 
@@ -126,11 +160,10 @@ func TestDownloadNonZeroExitButArtifactExists(t *testing.T) {
 	tmp := t.TempDir()
 	outFile := filepath.Join(tmp, "v", "title.mp4")
 
-	// Both Phase 1 (rc=3) and Phase 2 (rc=1) return non-zero, yet produce valid path & file
-	downloader.RunCaptureFn = func([]string) (int, string, string) {
-		return 3, outFile, ""
-	}
-	downloader.RunInheritFn = func([]string) int {
+	// Single-pass yt-dlp returns rc=1, yet writes filepath and produces valid file
+	downloader.RunInheritFn = func(args []string) int {
+		writePrintedPath(args, filepath.Join(tmp, "v", "title.webm"))
+		writePrintedPath(args, outFile) // after_move overrides before_dl
 		_ = os.MkdirAll(filepath.Dir(outFile), 0o755)
 		_ = os.WriteFile(outFile, []byte{0}, 0o644)
 		return 1
@@ -147,11 +180,8 @@ func TestDownloadNonZeroExitButArtifactExists(t *testing.T) {
 	if !res.Success || res.OutputPath != outFile {
 		t.Fatalf("expected success when file exists, got %+v", res)
 	}
-	if !hasSubMsg(res.Messages, "退出码 3") || !hasSubMsg(res.Messages, "predict") {
-		t.Fatalf("missing Phase 1 non-zero warning: %+v", res.Messages)
-	}
 	if !hasSubMsg(res.Messages, "退出码 1") {
-		t.Fatalf("missing Phase 2 non-zero warning: %+v", res.Messages)
+		t.Fatalf("missing non-zero warning: %+v", res.Messages)
 	}
 }
 
@@ -161,8 +191,8 @@ func TestDownloadModesAndFFmpegIntegration(t *testing.T) {
 
 	// 1. Audio mode without ffmpeg -> warns skip
 	audioOut := filepath.Join(tmp, "a", "song.m4a")
-	downloader.RunCaptureFn = func([]string) (int, string, string) { return 0, audioOut, "" }
-	downloader.RunInheritFn = func([]string) int {
+	downloader.RunInheritFn = func(args []string) int {
+		writePrintedPath(args, audioOut)
 		_ = os.MkdirAll(filepath.Dir(audioOut), 0o755)
 		_ = os.WriteFile(audioOut, []byte{0}, 0o644)
 		return 0
@@ -201,8 +231,8 @@ func TestDownloadModesAndFFmpegIntegration(t *testing.T) {
 
 	// 3. All mode without ffmpeg -> warns skip
 	videoOut := filepath.Join(tmp, "v", "clip.mp4")
-	downloader.RunCaptureFn = func([]string) (int, string, string) { return 0, videoOut, "" }
-	downloader.RunInheritFn = func([]string) int {
+	downloader.RunInheritFn = func(args []string) int {
+		writePrintedPath(args, videoOut)
 		_ = os.MkdirAll(filepath.Dir(videoOut), 0o755)
 		_ = os.WriteFile(videoOut, []byte{0}, 0o644)
 		return 0
@@ -242,15 +272,21 @@ func TestDownloadModesAndFFmpegIntegration(t *testing.T) {
 	}
 }
 
-func TestFindYtDlp(t *testing.T) {
+func TestFindYtDlpAndAria2c(t *testing.T) {
 	resetDownloaderHooks(t)
-	downloader.LookPathFn = func(string) (string, error) { return "/usr/bin/yt-dlp", nil }
+	downloader.LookPathFn = func(bin string) (string, error) { return "/usr/bin/" + bin, nil }
 	if got := downloader.FindYtDlp(); got != "/usr/bin/yt-dlp" {
+		t.Fatalf("got %q", got)
+	}
+	if got := downloader.FindAria2c(); got != "/usr/bin/aria2c" {
 		t.Fatalf("got %q", got)
 	}
 	downloader.LookPathFn = func(string) (string, error) { return "", errors.New("missing") }
 	if got := downloader.FindYtDlp(); got != "" {
 		t.Fatalf("expected empty, got %q", got)
+	}
+	if got := downloader.FindAria2c(); got != "" {
+		t.Fatalf("expected empty aria2c, got %q", got)
 	}
 }
 

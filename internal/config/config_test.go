@@ -35,3 +35,18 @@ func TestIsValidMode(t *testing.T) {
 		t.Errorf("expected bogus mode to be invalid")
 	}
 }
+
+func TestClampJobs(t *testing.T) {
+	if got := config.ClampJobs(0); got != config.DefaultJobs {
+		t.Fatalf("ClampJobs(0) = %d, want %d", got, config.DefaultJobs)
+	}
+	if got := config.ClampJobs(-3); got != config.DefaultJobs {
+		t.Fatalf("ClampJobs(-3) = %d, want %d", got, config.DefaultJobs)
+	}
+	if got := config.ClampJobs(2); got != 2 {
+		t.Fatalf("ClampJobs(2) = %d, want 2", got)
+	}
+	if got := config.ClampJobs(99); got != config.MaxJobs {
+		t.Fatalf("ClampJobs(99) = %d, want %d", got, config.MaxJobs)
+	}
+}

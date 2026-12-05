@@ -92,9 +92,12 @@
     const tDot = $("toolchainDot");
     const ytOK = st.toolchain.ytdlpReady;
     const ffOK = st.toolchain.ffmpegReady;
+    const a2OK = st.toolchain.aria2cReady;
     if (ytOK && ffOK) {
       tDot.className = "dot ok";
-      $("toolchainStatusText").textContent = "yt-dlp · ffmpeg 就绪";
+      $("toolchainStatusText").textContent = a2OK
+        ? "yt-dlp · ffmpeg · aria2c 极速就绪"
+        : "yt-dlp · ffmpeg 就绪";
     } else if (ytOK) {
       tDot.className = "dot warn";
       $("toolchainStatusText").textContent = "yt-dlp 就绪（ffmpeg 按需下载）";
@@ -304,6 +307,7 @@
   $("btnOpenSettings").addEventListener("click", () => {
     if (appState) {
       $("cfgMode").value = appState.mode || "all";
+      $("cfgJobs").value = String(appState.jobs || 1);
       $("cfgVideoDir").value = appState.videoDir || "";
       $("cfgAudioDir").value = appState.audioDir || "";
       $("cfgCookieDir").value = appState.cookieDir || "";
@@ -324,6 +328,7 @@
     try {
       const payload = {
         mode: $("cfgMode").value,
+        jobs: Number($("cfgJobs").value) || 1,
         videoDir: $("cfgVideoDir").value,
         audioDir: $("cfgAudioDir").value,
         cookieDir: $("cfgCookieDir").value,

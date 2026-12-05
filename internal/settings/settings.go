@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/f64393403-create/bili-dl-go/internal/config"
 	"github.com/f64393403-create/bili-dl-go/internal/paths"
 )
 
@@ -34,6 +35,7 @@ type Settings struct {
 	Mode      *string
 	Proxy     *string
 	Insecure  *bool
+	Jobs      *int
 	VideoDir  *string
 	AudioDir  *string
 	CookieDir *string
@@ -75,6 +77,10 @@ func Load(path string) (Settings, error) {
 	if v, ok := data["insecure"].(bool); ok {
 		s.Insecure = &v
 	}
+	if v, ok := data["jobs"].(int64); ok && v >= 1 {
+		j := config.ClampJobs(int(v))
+		s.Jobs = &j
+	}
 	if v, ok := data["video_dir"].(string); ok && v != "" {
 		exp := paths.ExpandUser(v)
 		s.VideoDir = &exp
@@ -104,6 +110,9 @@ func Save(path string, s Settings) error {
 	}
 	if s.Insecure != nil {
 		fmt.Fprintf(&b, "insecure = %t\n", *s.Insecure)
+	}
+	if s.Jobs != nil && *s.Jobs >= 1 {
+		fmt.Fprintf(&b, "jobs = %d\n", config.ClampJobs(*s.Jobs))
 	}
 	if s.VideoDir != nil && *s.VideoDir != "" {
 		fmt.Fprintf(&b, "video_dir = %s\n", strconv.Quote(*s.VideoDir))

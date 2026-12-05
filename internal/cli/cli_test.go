@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/f64393403-create/bili-dl-go/internal/cli"
@@ -26,6 +27,8 @@ func setupCLI(t *testing.T) (*bytes.Buffer, *bytes.Buffer) {
 	origStderr := ui.Stderr
 	origFindYt := cli.FindYtDlpFn
 	origFindFF := cli.FindFFmpegFn
+	origFindA2 := cli.FindAria2cFn
+	origStagger := cli.BatchStagger
 	origBootYt := cli.BootstrapYtDlpFn
 	origBootFF := cli.BootstrapFFmpegFn
 	origUpdateDeps := cli.UpdateDepsFn
@@ -69,6 +72,8 @@ func setupCLI(t *testing.T) (*bytes.Buffer, *bytes.Buffer) {
 		ui.Stderr = origStderr
 		cli.FindYtDlpFn = origFindYt
 		cli.FindFFmpegFn = origFindFF
+		cli.FindAria2cFn = origFindA2
+		cli.BatchStagger = origStagger
 		cli.BootstrapYtDlpFn = origBootYt
 		cli.BootstrapFFmpegFn = origBootFF
 		cli.UpdateDepsFn = origUpdateDeps
@@ -158,12 +163,19 @@ func TestParseArgsAllFlagsAndErrors(t *testing.T) {
 		{"--unknown"},
 		{"-z"},
 		{"--proxy"},
+		{"--jobs"},
+		{"--jobs=0"},
+		{"-j", "abc"},
 		{"--all=yes"},
 		{"url1", "url2"},
 	} {
 		if _, err := cli.ParseArgs(bad); err == nil {
 			t.Fatalf("expected error for %v", bad)
 		}
+	}
+
+	if a, err := cli.ParseArgs([]string{"-j3", "--jobs=99"}); err != nil || a.Jobs == nil || *a.Jobs != config.MaxJobs {
+		t.Fatalf("expected clamped jobs=%d, got %+v, %v", config.MaxJobs, a, err)
 	}
 }
 
@@ -342,6 +354,23 @@ func TestMainConfigLoadingNonInteractiveAndBatch(t *testing.T) {
 	}
 	if !strings.Contains(errBuf.String(), "1 成功") || !strings.Contains(errBuf.String(), "1 失败") {
 		t.Fatalf("unexpected partial failure summary: %q", errBuf.String())
+	}
+
+	// 4. Parallel batch download (-j 2)
+	errBuf.Reset()
+	cli.BatchStagger = 0
+	var parCalls atomic.Int32
+	cli.RunOnceFn = func(o cli.Options, _ string, _, _ string) bool {
+		if o.Jobs != 2 {
+			t.Errorf("expected worker Jobs=2, got %d", o.Jobs)
+		}
+		return parCalls.Add(1) == 1
+	}
+	if rc := cli.Main([]string{"-j", "2", "--batch-file", batchFile}); rc != 1 {
+		t.Fatalf("expected 1 on parallel partial failure, got %d", rc)
+	}
+	if parCalls.Load() != 2 || !strings.Contains(errBuf.String(), "并发: 2") {
+		t.Fatalf("unexpected parallel batch summary: calls=%d out=%q", parCalls.Load(), errBuf.String())
 	}
 }
 

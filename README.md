@@ -33,8 +33,10 @@ dependencies**, single static binary, foobar2000-friendly audio output.
   (`bili-dl-gui.exe` on Windows with zero console popup, or `bili-dl --gui` on
   any OS) featuring live SSE download progress, drag-and-drop Cookie `.txt`
   import, batch URL queuing, and visual `config.toml` settings.
-- **Batch download** — download a list of URLs sequentially from a text file or
-  paste multiple lines directly into the GUI.
+- **Batch download & acceleration** — single-pass `yt-dlp` execution with
+  concurrent fragments, 10 MiB ranged HTTP chunking (or automatic 8-connection
+  `aria2c` Range splitting when `aria2c` is on `PATH`), and configurable batch
+  parallelism (`-j 1..4` / `jobs` in `config.toml` or GUI).
 
 ## Install
 
@@ -102,6 +104,7 @@ bili-dl https://www.bilibili.com/video/BV...     # one-shot (video + audio)
 bili-dl -a https://www.bilibili.com/video/BV...  # audio only
 bili-dl -v https://www.bilibili.com/video/BV...  # video only
 bili-dl --batch-file urls.txt                    # batch: download all URLs in file
+bili-dl -j 2 --batch-file urls.txt               # parallel batch (up to 4 workers)
 ```
 
 | OS | Videos | Audio |
@@ -119,6 +122,7 @@ don't repeat CLI flags every time:
 
 ```toml
 mode = "a"                      # "all" | "v" | "a"
+jobs = 2                        # parallel batch workers (1-4, default: 1)
 proxy = "http://127.0.0.1:7890" # set proxy = "" to explicitly ignore env proxies
 insecure = false
 video_dir = "~/Videos/bilibili_videos"
@@ -152,6 +156,7 @@ bili-dl --batch-file urls.txt
 | `-v`, `--video` | video only (MP4) |
 | `-a`, `--audio` | audio only (M4A, faststart ISOM) |
 | `-k`, `--insecure` | skip TLS certificate verification |
+| `-j`, `--jobs N` | parallel batch download workers, `1-4` (default: `1`) |
 | `--proxy URL` | proxy for yt-dlp (env: `HTTPS_PROXY`/`HTTP_PROXY`) |
 | `--no-color` | disable colored output (also: `NO_COLOR` env var) |
 | `--gui` | launch desktop Web UI window |
@@ -178,8 +183,8 @@ bili-dl --batch-file urls.txt
 - **Single video only** — `--no-playlist` is always passed, so multi-P
   videos, collections, and favourites are not downloaded as a batch. Give
   each part's URL separately (or list them in a `--batch-file`).
-- **Batch downloads are sequential** — no concurrency, keeping memory low and
-  avoiding rate-limit blocks on Bilibili.
+- **Bounded batch concurrency** — `--jobs` is capped at `4` with staggered worker
+  starts to avoid triggering Bilibili rate-limit (`HTTP 412`) blocks.
 - **Re-downloading overwrites** — running the same URL twice re-downloads and
   replaces the file.
 
