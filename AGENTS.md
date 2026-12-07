@@ -23,8 +23,8 @@ bili_dl_go/
 │   ├── cookiesource/                 # Cookie 源自动发现、过滤与文本直导（纯逻辑，无 ui）
 │   ├── cookiestore/                  # Cookie 校验、nav 在线探测与 EnsureCookie 编排（纯逻辑，无 ui）
 │   ├── toolchain/                    # yt-dlp / ffmpeg 自动发现、首次按需下载与 SHA-256 校验（纯逻辑，无 ui）
-│   ├── ffmpeg/                       # 单趟零损失音频提取与 +faststart 容器重封装（纯逻辑，无 ui）
-│   ├── downloader/                   # yt-dlp 单趟下载、分块/aria2c 加速、流式进度与 CP_ACP 解码（纯逻辑，无 ui）
+│   ├── ffmpeg/                       # 零损失 MP4 混流、单趟音频提取与 +faststart 容器重封装（纯逻辑，无 ui）
+│   ├── downloader/                   # 原生 Go WBI 解析、多云 CDN 竞速、HTTP/2 32 流分段下载与 yt-dlp 回退（纯逻辑，无 ui）
 │   ├── ui/                           # stderr ANSI 彩色输出、NO_COLOR/TERM=dumb、Windows VT（仅被 cli 调用）
 │   ├── webui/                        # 嵌入式桌面 Web UI 服务、SSE 实时进度与 Edge/Chrome App 启动器（无 ui 依赖）
 │   └── cli/                          # CLI 展示与控制层：参数解析、配置合并、批量下载、REPL、--gui

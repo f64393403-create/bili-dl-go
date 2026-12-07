@@ -250,10 +250,75 @@ func RunOnce(opts Options, url, ytdlp, ffmpegBin string) bool {
 	if opts.Jobs > 1 {
 		// Suppress interleaved raw progress bars across concurrent workers.
 		cfg.OnProgress = func(string) {}
+	} else {
+		cfg.OnProgressEvent = NewCLIProgressReporter()
 	}
 	res := DownloadFn(url, cfg)
+	if opts.Jobs <= 1 {
+		ui.ClearStatusLine()
+	}
 	Emit(res.Messages)
 	return res.Success
+}
+
+// NewCLIProgressReporter builds a stage-aware visual progress bar presenter:
+//   - Interactive TTY: live single-line updating bar + stage completion checkmarks.
+//   - Non-TTY / Skill / Log: clean stage transitions + 10% milestone bar snapshots.
+func NewCLIProgressReporter() func(downloader.ProgressEvent) {
+	nextMilestone := 0
+	var hasActiveLine bool
+
+	return func(ev downloader.ProgressEvent) {
+		emitMu.Lock()
+		defer emitMu.Unlock()
+
+		isTTY := ui.IsStderrTTY()
+		if ev.Stage != downloader.StageDownload {
+			if ev.Done {
+				if isTTY && hasActiveLine {
+					ui.ClearStatusLine()
+					hasActiveLine = false
+				}
+				detail := ev.Detail
+				if detail == "" {
+					detail = "完成"
+				}
+				ui.Info(fmt.Sprintf("  [%d/%d %s] ✓ %s", ev.StageIndex, ev.StageTotal, ev.StageLabel, detail))
+			} else if isTTY {
+				ui.StatusLine("  " + downloader.FormatTransferLine(ev))
+				hasActiveLine = true
+			}
+			return
+		}
+
+		// Stage 3: byte-level download progress bar
+		line := "  " + downloader.FormatTransferLine(ev)
+		if isTTY {
+			if ev.Done {
+				ui.ClearStatusLine()
+				hasActiveLine = false
+				ui.Ok(line)
+			} else {
+				ui.StatusLine(line)
+				hasActiveLine = true
+			}
+			return
+		}
+
+		// Non-TTY / agent skill output: emit clean visual bar every 10% milestone.
+		pctInt := int(ev.Percent)
+		if ev.Done {
+			if nextMilestone <= 100 {
+				ui.Info(line)
+				nextMilestone = 110
+			}
+			return
+		}
+		if pctInt >= nextMilestone {
+			ui.Info(line)
+			nextMilestone = (pctInt/10 + 1) * 10
+		}
+	}
 }
 
 // BatchDownload downloads multiple URLs (sequentially when Jobs <= 1, or across a

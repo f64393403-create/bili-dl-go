@@ -22,6 +22,9 @@ func resetDownloaderHooks(t *testing.T) {
 	origStr := downloader.RunStreamFn
 	origRep := downloader.RepairAudioFn
 	origExt := downloader.ExtractFn
+	origMux := downloader.MuxMP4Fn
+	origRemux := downloader.RemuxAudioStreamFn
+	origTurbo := downloader.TurboDownloadFn
 	t.Cleanup(func() {
 		downloader.LookPathFn = origLook
 		downloader.RunCaptureFn = origCap
@@ -29,6 +32,9 @@ func resetDownloaderHooks(t *testing.T) {
 		downloader.RunStreamFn = origStr
 		downloader.RepairAudioFn = origRep
 		downloader.ExtractFn = origExt
+		downloader.MuxMP4Fn = origMux
+		downloader.RemuxAudioStreamFn = origRemux
+		downloader.TurboDownloadFn = origTurbo
 	})
 }
 

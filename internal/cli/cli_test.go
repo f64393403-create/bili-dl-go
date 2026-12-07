@@ -551,3 +551,36 @@ func TestAutoBootstrapAndUpdateDepsInMain(t *testing.T) {
 		t.Fatalf("expected 1 for --gui error, got %d", rc)
 	}
 }
+
+func TestCLIProgressReporterTTYAndNonTTY(t *testing.T) {
+	_, errBuf := setupCLI(t)
+
+	// 1. Non-TTY mode emits clean 10% milestone bars and stage completions without \r
+	ui.IsStderrTTY = func() bool { return false }
+	rep := cli.NewCLIProgressReporter()
+	rep(downloader.ProgressEvent{Stage: downloader.StageResolve, StageIndex: 1, StageTotal: 4, StageLabel: "解析视频", Done: true, Detail: "Title (1080P)"})
+	rep(downloader.ProgressEvent{Stage: downloader.StageDownload, StageIndex: 3, StageTotal: 4, StageLabel: "高速下载", Percent: 0, TotalBytes: 10 << 20})
+	rep(downloader.ProgressEvent{Stage: downloader.StageDownload, StageIndex: 3, StageTotal: 4, StageLabel: "高速下载", Percent: 5.0, TotalBytes: 10 << 20})
+	rep(downloader.ProgressEvent{Stage: downloader.StageDownload, StageIndex: 3, StageTotal: 4, StageLabel: "高速下载", Percent: 12.0, Downloaded: 1 << 20, TotalBytes: 10 << 20, SpeedBPS: 20 << 20, ETASeconds: 1})
+	rep(downloader.ProgressEvent{Stage: downloader.StageDownload, StageIndex: 3, StageTotal: 4, StageLabel: "高速下载", Percent: 100, Downloaded: 10 << 20, TotalBytes: 10 << 20, SpeedBPS: 20 << 20, Done: true})
+
+	out := errBuf.String()
+	if strings.Contains(out, "\r") {
+		t.Fatalf("non-TTY output must not contain carriage returns: %q", out)
+	}
+	if strings.Contains(out, "5.0%") || !strings.Contains(out, "12.0%") || !strings.Contains(out, "100.0%") || !strings.Contains(out, "Title (1080P)") {
+		t.Fatalf("unexpected non-TTY milestone output:\n%s", out)
+	}
+
+	// 2. TTY mode uses in-place StatusLine (\r\x1b[K) and finishes cleanly
+	errBuf.Reset()
+	ui.IsStderrTTY = func() bool { return true }
+	repTTY := cli.NewCLIProgressReporter()
+	repTTY(downloader.ProgressEvent{Stage: downloader.StageCDNRace, StageIndex: 2, StageTotal: 4, StageLabel: "优选节点", Percent: 0, Detail: "racing"})
+	repTTY(downloader.ProgressEvent{Stage: downloader.StageCDNRace, StageIndex: 2, StageTotal: 4, StageLabel: "优选节点", Percent: 100, Done: true, Detail: "akam"})
+	repTTY(downloader.ProgressEvent{Stage: downloader.StageDownload, StageIndex: 3, StageTotal: 4, StageLabel: "高速下载", Percent: 50, Downloaded: 5 << 20, TotalBytes: 10 << 20, SpeedBPS: 25 << 20})
+	repTTY(downloader.ProgressEvent{Stage: downloader.StageDownload, StageIndex: 3, StageTotal: 4, StageLabel: "高速下载", Percent: 100, Downloaded: 10 << 20, TotalBytes: 10 << 20, SpeedBPS: 25 << 20, Done: true})
+	if !strings.Contains(errBuf.String(), "\r\x1b[K") || !strings.Contains(errBuf.String(), "50.0%") || !strings.Contains(errBuf.String(), "100.0%") {
+		t.Fatalf("unexpected TTY progress output: %q", errBuf.String())
+	}
+}

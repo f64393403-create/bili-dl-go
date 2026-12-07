@@ -82,23 +82,28 @@ offline/WAF-limited).
 
 ## 3. Download Workflows
 
-### Single URL Download
+### Single URL Download & Visual Progress Bar
+
+Every download visualizes a **4-stage pipeline** (`[1/4 解析视频]` → `[2/4 优选节点]` →
+`[3/4 高速下载]` → `[4/4 无损封装]`):
+- **Interactive TTY:** live single-line `[████████████░░░░░░░░] 60.1% | 1142.0 MiB / 1901.6 MiB | 25.29 MiB/s | ETA 00:30` bar on `stderr`.
+- **Non-TTY / Agent Skill runs:** append `2>&1 | cat` when invoking from a PTY-backed agent shell to receive clean 10% milestone visual bars (`0%`, `10%`, ..., `100%`) instead of 8 Hz `\r` refreshes.
 
 ```bash
 # Default (--all): best MP4 video + extracted lossless faststart M4A audio
-<path/to/this/skill>/scripts/bili-dl-run.sh "https://www.bilibili.com/video/BV1xx411c7mD"
+<path/to/this/skill>/scripts/bili-dl-run.sh "https://www.bilibili.com/video/BV1xx411c7mD" 2>&1 | cat
 
 # Audio only (-a / --audio): direct M4A remuxed with -c:a copy -movflags +faststart (foobar2000-ready)
-<path/to/this/skill>/scripts/bili-dl-run.sh -a "https://www.bilibili.com/video/BV1xx411c7mD"
+<path/to/this/skill>/scripts/bili-dl-run.sh -a "https://www.bilibili.com/video/BV1xx411c7mD" 2>&1 | cat
 
 # Video only (-v / --video): merged MP4 only
-<path/to/this/skill>/scripts/bili-dl-run.sh -v "https://www.bilibili.com/video/BV1xx411c7mD"
+<path/to/this/skill>/scripts/bili-dl-run.sh -v "https://www.bilibili.com/video/BV1xx411c7mD" 2>&1 | cat
 
-# Custom output directories and proxy
+# Custom output directories and HTTP or SOCKS5 proxy
 <path/to/this/skill>/scripts/bili-dl-run.sh -a \
   --audio-dir "~/Music/bili" \
-  --proxy "http://127.0.0.1:7890" \
-  "https://www.bilibili.com/video/BV1xx411c7mD"
+  --proxy "socks5://127.0.0.1:1080" \
+  "https://www.bilibili.com/video/BV1xx411c7mD" 2>&1 | cat
 ```
 
 ### Batch Download & Parallel Acceleration
@@ -113,19 +118,14 @@ Create a UTF-8 `.txt` list (one URL per line, `#` for comments) and run:
 <path/to/this/skill>/scripts/bili-dl-run.sh -j 2 --batch-file urls.txt
 ```
 
-### Transfer Speed & Optional `aria2c` Multi-Connection Acceleration
+### Native Go Turbo Engine & Fallback Acceleration
 
-- **Built-in acceleration (always active):** `bili-dl` runs `yt-dlp` in a
-  **single pass** (`--print-to-file`), fetches up to **4 concurrent fragments**,
-  and uses **64 KiB buffers + 10 MiB ranged HTTP chunks** (`--http-chunk-size 10M`)
-  to defeat Bilibili CDN mid-stream per-GET throttling.
-- **Optional `aria2c` turbo mode:** If `aria2c` is installed on `PATH` (and the
-  active proxy is not `socks5://`), `bili-dl` automatically enables
-  `--downloader aria2c` (`-x 8 -s 8 -k 1M --file-allocation=none`) to split
-  each DASH `.m4s` stream across **8 parallel HTTP Range connections**. To
-  maximize download speed on slow CDN routes, install `aria2` (`apt install aria2`
-  / `brew install aria2` / `winget install aria2.aria2`) and `bili-dl` will pick
-  it up automatically.
+- **Native Go WBI + HTTP/2 Multi-Stream Engine (default for `BV...`, `av...`, `?p=N`, `b23.tv`):**
+  1. **Parallel WBI + `playurl` resolution (~0.2–0.3s):** resolves highest unlocked DASH video/audio URLs directly in Go stdlib without waiting for Python cold startup.
+  2. **2-Tier CDN Mirror Sprint:** tests GeoDNS primary + `backup_url` nodes first (~200ms fast path if >= 6 MiB/s), and automatically sweeps 12 official Bilibili UPOS CDN clusters (with bounded concurrency and cached DNS) if the assigned node is throttled or on slow PCDN/MCDN.
+  3. **32-Stream HTTP/2 × 2 MiB Range Engine:** multiplexes 2 MiB Range chunks (sized to Bilibili/Akamai's burst window) across up to 32 concurrent streams, writing directly to pre-sized file offsets via `WriteAt` with automatic per-chunk backup-mirror failover and built-in `http(s)://` + `socks5://` proxy support.
+  4. **Parallel Muxing:** in `--all` mode, MP4 stream copy and M4A `+faststart` remuxing run concurrently directly from the downloaded DASH tracks.
+- **Automatic `yt-dlp` fallback:** non-standard URLs (e.g. Bangumi `ep`/`ss`) seamlessly fall back to single-pass `yt-dlp` (`--print-to-file`, 10 MiB HTTP chunks, or auto-detected `aria2c -x 8`).
 
 ### Managed `yt-dlp` & `ffmpeg` Dependencies
 

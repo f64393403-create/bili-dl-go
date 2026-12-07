@@ -235,3 +235,50 @@ func TestDefaultRunSubprocessHelper(t *testing.T) {
 		t.Fatal("expected non-zero rc for missing binary")
 	}
 }
+
+func TestMuxVideoAudioAndRemuxAudioToM4A(t *testing.T) {
+	resetFFmpegHooks(t)
+	tmp := t.TempDir()
+	vStream := filepath.Join(tmp, "v.m4s")
+	aStream := filepath.Join(tmp, "a.m4s")
+	_ = os.WriteFile(vStream, []byte{1, 2, 3}, 0o644)
+	_ = os.WriteFile(aStream, []byte{4, 5, 6}, 0o644)
+
+	outMP4 := filepath.Join(tmp, "out", "merged.mp4")
+	outM4A := filepath.Join(tmp, "audio", "track.m4a")
+
+	// 1. Success paths
+	ffmpeg.RunFn = func(args []string) (int, string) {
+		_ = os.WriteFile(args[len(args)-1], []byte("muxed-bytes"), 0o644)
+		return 0, ""
+	}
+	muxOK := ffmpeg.MuxVideoAudio(vStream, aStream, outMP4, "ffmpeg")
+	if !muxOK.Success || muxOK.OutputPath != outMP4 {
+		t.Fatalf("MuxVideoAudio failed: %+v", muxOK)
+	}
+	remuxOK := ffmpeg.RemuxAudioToM4A(aStream, outM4A, "ffmpeg")
+	if !remuxOK.Success || !containsMsg(remuxOK.Messages, "容器已修复") {
+		t.Fatalf("RemuxAudioToM4A failed: %+v", remuxOK)
+	}
+
+	// 2. Failure paths (non-zero rc & rename error)
+	ffmpeg.RunFn = func([]string) (int, string) { return 1, "Invalid data" }
+	if res := ffmpeg.MuxVideoAudio(vStream, aStream, outMP4, "ffmpeg"); res.Success || !containsMsg(res.Messages, "Invalid data") {
+		t.Fatalf("expected MuxVideoAudio error, got %+v", res)
+	}
+	if res := ffmpeg.RemuxAudioToM4A(aStream, outM4A, "ffmpeg"); res.Success || !containsMsg(res.Messages, "Invalid data") {
+		t.Fatalf("expected RemuxAudioToM4A error, got %+v", res)
+	}
+
+	ffmpeg.RunFn = func(args []string) (int, string) {
+		_ = os.WriteFile(args[len(args)-1], []byte("muxed-bytes"), 0o644)
+		return 0, ""
+	}
+	ffmpeg.RenameFn = func(string, string) error { return errors.New("disk locked") }
+	if res := ffmpeg.MuxVideoAudio(vStream, aStream, outMP4, "ffmpeg"); res.Success {
+		t.Fatal("expected MuxVideoAudio rename failure")
+	}
+	if res := ffmpeg.RemuxAudioToM4A(aStream, outM4A, "ffmpeg"); res.Success {
+		t.Fatal("expected RemuxAudioToM4A rename failure")
+	}
+}

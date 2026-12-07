@@ -244,3 +244,141 @@ func ExtractAudio(videoPath, audioDir, ffmpegBin string) ExtractResult {
 		AudioPath: audioPath,
 	}
 }
+
+// MuxResult holds the outcome of a lossless video + audio MP4 container merge.
+type MuxResult struct {
+	Success    bool
+	Messages   []config.Message
+	OutputPath string
+}
+
+// MuxVideoAudio merges a raw DASH video stream and audio stream into an MP4
+// container with "-c copy" via an atomic temporary file.
+func MuxVideoAudio(videoStreamPath, audioStreamPath, outputMP4Path, ffmpegBin string) MuxResult {
+	if err := MkdirAllFn(filepath.Dir(outputMP4Path), 0o755); err != nil {
+		return MuxResult{
+			Success: false,
+			Messages: []config.Message{
+				{Level: "error", Text: fmt.Sprintf("[失败] 无法创建视频目录: %v", err)},
+			},
+		}
+	}
+
+	stem := fileStem(outputMP4Path)
+	tempPath := filepath.Join(filepath.Dir(outputMP4Path), fmt.Sprintf("_temp_%s_%s.mp4", stem, randomHex8()))
+
+	rc, stderr := RunFn([]string{
+		ffmpegBin,
+		"-y",
+		"-hide_banner",
+		"-loglevel", "error",
+		"-i", videoStreamPath,
+		"-i", audioStreamPath,
+		"-map", "0:v:0",
+		"-map", "1:a:0",
+		"-c", "copy",
+		tempPath,
+	})
+	if rc != 0 {
+		_ = os.Remove(tempPath)
+		return MuxResult{
+			Success: false,
+			Messages: []config.Message{
+				{Level: "error", Text: fmt.Sprintf("[失败] 音视频合并失败%s", stderrDetail(stderr))},
+			},
+		}
+	}
+
+	info, err := StatFn(tempPath)
+	if err != nil || info.Size() == 0 {
+		_ = os.Remove(tempPath)
+		return MuxResult{
+			Success: false,
+			Messages: []config.Message{
+				{Level: "error", Text: fmt.Sprintf("[失败] 音视频合并失败%s", stderrDetail(stderr))},
+			},
+		}
+	}
+
+	if err := RenameFn(tempPath, outputMP4Path); err != nil {
+		_ = os.Remove(tempPath)
+		return MuxResult{
+			Success: false,
+			Messages: []config.Message{
+				{Level: "error", Text: fmt.Sprintf("[失败] 无法写入合并视频文件: %v", err)},
+			},
+		}
+	}
+
+	return MuxResult{
+		Success:    true,
+		OutputPath: outputMP4Path,
+	}
+}
+
+// RemuxAudioToM4A remuxes a raw DASH audio stream directly into destM4APath
+// with "-c:a copy -movflags +faststart" in a single atomic pass.
+func RemuxAudioToM4A(srcAudioStreamPath, destM4APath, ffmpegBin string) RepairResult {
+	if err := MkdirAllFn(filepath.Dir(destM4APath), 0o755); err != nil {
+		return RepairResult{
+			Success: false,
+			Messages: []config.Message{
+				{Level: "error", Text: fmt.Sprintf("[失败] 无法创建音频目录: %v", err)},
+			},
+		}
+	}
+
+	stem := fileStem(destM4APath)
+	tempPath := filepath.Join(filepath.Dir(destM4APath), fmt.Sprintf("_temp_%s_%s.m4a", stem, randomHex8()))
+
+	rc, stderr := RunFn([]string{
+		ffmpegBin,
+		"-y",
+		"-hide_banner",
+		"-loglevel", "error",
+		"-i", srcAudioStreamPath,
+		"-map", "0:a:0",
+		"-vn",
+		"-c:a", "copy",
+		"-map_metadata", "0",
+		"-movflags", "+faststart",
+		tempPath,
+	})
+	if rc != 0 {
+		_ = os.Remove(tempPath)
+		return RepairResult{
+			Success: false,
+			Messages: []config.Message{
+				{Level: "error", Text: fmt.Sprintf("[失败] 容器修复失败%s", stderrDetail(stderr))},
+			},
+		}
+	}
+
+	info, err := StatFn(tempPath)
+	if err != nil || info.Size() == 0 {
+		_ = os.Remove(tempPath)
+		return RepairResult{
+			Success: false,
+			Messages: []config.Message{
+				{Level: "error", Text: fmt.Sprintf("[失败] 容器修复失败%s", stderrDetail(stderr))},
+			},
+		}
+	}
+
+	if err := RenameFn(tempPath, destM4APath); err != nil {
+		_ = os.Remove(tempPath)
+		return RepairResult{
+			Success: false,
+			Messages: []config.Message{
+				{Level: "error", Text: fmt.Sprintf("[失败] 容器修复失败（无法写入文件: %v）", err)},
+			},
+		}
+	}
+
+	return RepairResult{
+		Success: true,
+		Messages: []config.Message{
+			{Level: "ok", Text: fmt.Sprintf("[完成!] 容器已修复: %s", destM4APath)},
+		},
+	}
+}

@@ -169,14 +169,20 @@ type ToolchainStatus struct {
 
 // JobStatus tracks the currently active download or toolchain update job.
 type JobStatus struct {
-	Running    bool    `json:"running"`
-	Kind       string  `json:"kind"`
-	Current    int     `json:"current"`
-	Total      int     `json:"total"`
-	CurrentURL string  `json:"currentUrl"`
-	Percent    float64 `json:"percent"`
-	Speed      string  `json:"speed"`
-	ETA        string  `json:"eta"`
+	Running     bool    `json:"running"`
+	Kind        string  `json:"kind"`
+	Current     int     `json:"current"`
+	Total       int     `json:"total"`
+	CurrentURL  string  `json:"currentUrl"`
+	Stage       string  `json:"stage,omitempty"`
+	StageIndex  int     `json:"stageIndex,omitempty"`
+	StageLabel  string  `json:"stageLabel,omitempty"`
+	Percent     float64 `json:"percent"`
+	Transferred string  `json:"transferred,omitempty"`
+	Speed       string  `json:"speed"`
+	ETA         string  `json:"eta"`
+	CDNHost     string  `json:"cdnHost,omitempty"`
+	Streams     int     `json:"streams,omitempty"`
 }
 
 // HistoryItem records a completed download attempt in the current session.
@@ -207,18 +213,24 @@ type StateSnapshot struct {
 }
 
 type sseEvent struct {
-	Type    string         `json:"type"`
-	Level   string         `json:"level,omitempty"`
-	Text    string         `json:"text,omitempty"`
-	TS      string         `json:"ts,omitempty"`
-	Percent float64        `json:"percent,omitempty"`
-	Speed   string         `json:"speed,omitempty"`
-	ETA     string         `json:"eta,omitempty"`
-	Raw     string         `json:"raw,omitempty"`
-	Current int            `json:"current,omitempty"`
-	Total   int            `json:"total,omitempty"`
-	URL     string         `json:"url,omitempty"`
-	State   *StateSnapshot `json:"state,omitempty"`
+	Type        string         `json:"type"`
+	Level       string         `json:"level,omitempty"`
+	Text        string         `json:"text,omitempty"`
+	TS          string         `json:"ts,omitempty"`
+	Stage       string         `json:"stage,omitempty"`
+	StageIndex  int            `json:"stageIndex,omitempty"`
+	StageLabel  string         `json:"stageLabel,omitempty"`
+	Percent     float64        `json:"percent,omitempty"`
+	Transferred string         `json:"transferred,omitempty"`
+	Speed       string         `json:"speed,omitempty"`
+	ETA         string         `json:"eta,omitempty"`
+	CDNHost     string         `json:"cdnHost,omitempty"`
+	Streams     int            `json:"streams,omitempty"`
+	Raw         string         `json:"raw,omitempty"`
+	Current     int            `json:"current,omitempty"`
+	Total       int            `json:"total,omitempty"`
+	URL         string         `json:"url,omitempty"`
+	State       *StateSnapshot `json:"state,omitempty"`
 }
 
 // Server hosts the embedded Web UI and coordinates domain operations.
@@ -1157,6 +1169,65 @@ func (s *Server) runDownloadJob(ctx context.Context, urls []string, mode string,
 		s.broadcastState()
 	}
 
+	makeProgressEventHandler := func(u string) func(downloader.ProgressEvent) {
+		return func(ev downloader.ProgressEvent) {
+			var transferred, speed, eta string
+			if ev.TotalBytes > 0 {
+				transferred = fmt.Sprintf("%s / %s", downloader.FormatMiB(ev.Downloaded), downloader.FormatMiB(ev.TotalBytes))
+			}
+			if ev.SpeedBPS > 0 {
+				speed = downloader.FormatSpeedMiBps(ev.SpeedBPS)
+			}
+			if ev.Stage == downloader.StageDownload && !ev.Done {
+				eta = downloader.FormatETA(ev.ETASeconds)
+			}
+
+			s.mu.Lock()
+			s.job.Stage = ev.Stage
+			s.job.StageIndex = ev.StageIndex
+			s.job.StageLabel = ev.StageLabel
+			s.job.Percent = ev.Percent
+			s.job.Transferred = transferred
+			s.job.Speed = speed
+			s.job.ETA = eta
+			if ev.CDNHost != "" {
+				s.job.CDNHost = ev.CDNHost
+			}
+			if ev.Streams > 0 {
+				s.job.Streams = ev.Streams
+			}
+			s.job.CurrentURL = u
+			cur, tot := s.job.Current, s.job.Total
+			cdnHost, streams := s.job.CDNHost, s.job.Streams
+			s.mu.Unlock()
+
+			s.broadcast(sseEvent{
+				Type:        "progress",
+				Stage:       ev.Stage,
+				StageIndex:  ev.StageIndex,
+				StageLabel:  ev.StageLabel,
+				Percent:     ev.Percent,
+				Transferred: transferred,
+				Speed:       speed,
+				ETA:         eta,
+				CDNHost:     cdnHost,
+				Streams:     streams,
+				Raw:         ev.Detail,
+				Current:     cur,
+				Total:       tot,
+				URL:         u,
+			})
+
+			if ev.Done && ev.Stage != downloader.StageDownload {
+				detail := ev.Detail
+				if detail == "" {
+					detail = "完成"
+				}
+				s.emitLog("info", fmt.Sprintf("[%d/%d %s] ✓ %s", ev.StageIndex, ev.StageTotal, ev.StageLabel, detail))
+			}
+		}
+	}
+
 	var failures atomic.Int32
 	if workers <= 1 {
 		for i, u := range urls {
@@ -1168,28 +1239,38 @@ func (s *Server) runDownloadJob(ctx context.Context, urls []string, mode string,
 			s.mu.Lock()
 			s.job.Current = i + 1
 			s.job.CurrentURL = u
+			s.job.Stage = downloader.StageResolve
+			s.job.StageIndex = 1
+			s.job.StageLabel = "解析视频"
 			s.job.Percent = 0
+			s.job.Transferred = ""
 			s.job.Speed = ""
 			s.job.ETA = ""
+			s.job.CDNHost = ""
+			s.job.Streams = 0
 			s.mu.Unlock()
 			s.broadcastState()
 
 			s.emitLog("info", fmt.Sprintf("[开始] (%d/%d) %s", i+1, total, u))
 
 			dlCfg := downloader.DownloadConfig{
-				Mode:       mode,
-				VideoDir:   videoDir,
-				AudioDir:   audioDir,
-				CookiePath: BiliCookiePathFn(cookieDir),
-				Proxy:      proxy,
-				Insecure:   insecure,
-				YtDlp:      ytdlp,
-				FFmpegBin:  ffmpegBin,
-				UseAria2c:  useAria2c,
-				Context:    ctx,
+				Mode:            mode,
+				VideoDir:        videoDir,
+				AudioDir:        audioDir,
+				CookiePath:      BiliCookiePathFn(cookieDir),
+				Proxy:           proxy,
+				Insecure:        insecure,
+				YtDlp:           ytdlp,
+				FFmpegBin:       ffmpegBin,
+				UseAria2c:       useAria2c,
+				Context:         ctx,
+				OnProgressEvent: makeProgressEventHandler(u),
 				OnProgress: func(line string) {
 					if p := ParseProgressLine(line); p.IsProgress {
 						s.mu.Lock()
+						s.job.Stage = downloader.StageDownload
+						s.job.StageIndex = 3
+						s.job.StageLabel = "高速下载"
 						s.job.Percent = p.Percent
 						if p.Speed != "" {
 							s.job.Speed = p.Speed
@@ -1200,14 +1281,17 @@ func (s *Server) runDownloadJob(ctx context.Context, urls []string, mode string,
 						cur, tot := s.job.Current, s.job.Total
 						s.mu.Unlock()
 						s.broadcast(sseEvent{
-							Type:    "progress",
-							Percent: p.Percent,
-							Speed:   p.Speed,
-							ETA:     p.ETA,
-							Raw:     line,
-							Current: cur,
-							Total:   tot,
-							URL:     u,
+							Type:       "progress",
+							Stage:      downloader.StageDownload,
+							StageIndex: 3,
+							StageLabel: "高速下载",
+							Percent:    p.Percent,
+							Speed:      p.Speed,
+							ETA:        p.ETA,
+							Raw:        line,
+							Current:    cur,
+							Total:      tot,
+							URL:        u,
 						})
 						return
 					}
@@ -1262,16 +1346,17 @@ func (s *Server) runDownloadJob(ctx context.Context, urls []string, mode string,
 
 					u := task.url
 					dlCfg := downloader.DownloadConfig{
-						Mode:       mode,
-						VideoDir:   videoDir,
-						AudioDir:   audioDir,
-						CookiePath: BiliCookiePathFn(cookieDir),
-						Proxy:      proxy,
-						Insecure:   insecure,
-						YtDlp:      ytdlp,
-						FFmpegBin:  ffmpegBin,
-						UseAria2c:  useAria2c,
-						Context:    ctx,
+						Mode:            mode,
+						VideoDir:        videoDir,
+						AudioDir:        audioDir,
+						CookiePath:      BiliCookiePathFn(cookieDir),
+						Proxy:           proxy,
+						Insecure:        insecure,
+						YtDlp:           ytdlp,
+						FFmpegBin:       ffmpegBin,
+						UseAria2c:       useAria2c,
+						Context:         ctx,
+						OnProgressEvent: makeProgressEventHandler(u),
 						OnProgress: func(line string) {
 							if p := ParseProgressLine(line); p.IsProgress {
 								s.mu.Lock()

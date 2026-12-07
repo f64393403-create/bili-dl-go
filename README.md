@@ -33,10 +33,17 @@ dependencies**, single static binary, foobar2000-friendly audio output.
   (`bili-dl-gui.exe` on Windows with zero console popup, or `bili-dl --gui` on
   any OS) featuring live SSE download progress, drag-and-drop Cookie `.txt`
   import, batch URL queuing, and visual `config.toml` settings.
-- **Batch download & acceleration** — single-pass `yt-dlp` execution with
-  concurrent fragments, 10 MiB ranged HTTP chunking (or automatic 8-connection
-  `aria2c` Range splitting when `aria2c` is on `PATH`), and configurable batch
-  parallelism (`-j 1..4` / `jobs` in `config.toml` or GUI).
+- **Native Go Turbo Engine** — resolves Bilibili WBI + `playurl` streams directly
+  in Go (~0.25s startup), races Bilibili CDN mirrors to bypass throttled PCDN/MCDN
+  nodes, and downloads DASH video + audio simultaneously over **32 multiplexed
+  HTTP/2 Range streams (2 MiB chunks)** with direct `WriteAt` I/O, built-in
+  `http(s)://` + `socks5://` proxy support, and automatic `yt-dlp` fallback.
+- **4-Stage Visual Progress Bar** — visualizes `[1/4 解析视频]` → `[2/4 优选节点]` →
+  `[3/4 高速下载]` → `[4/4 无损封装]` with a live terminal progress bar, clean 10%
+  milestone snapshots in non-TTY/CI logs, and a 4-step pipeline stepper in the
+  desktop Web UI.
+- **Batch download** — configurable batch parallelism (`-j 1..4` / `jobs` in
+  `config.toml` or GUI) with staggered worker startup.
 
 ## Install
 

@@ -31,12 +31,14 @@
    - If `cookies_bilibili.txt` itself contains raw header cookies, `EnsureCookie`
      normalizes it in-place to Netscape format before validation.
 2. **foobar2000 Audio Container Standardization (`internal/ffmpeg`):**
-   - `-a` (direct audio) runs `ffmpeg.RepairAudioContainer` (`-c:a copy -movflags +faststart`, UUID temp file, `>= 0.5` size-ratio sanity check).
-   - `all` (extracted audio) runs `ffmpeg.ExtractAudio` in a **single** `-c:a copy -movflags +faststart` pass via an atomic temp file, avoiding a redundant second remux.
-3. **Single-Pass Download & Transport Acceleration (`internal/downloader`):**
-   - Uses `--no-simulate --print-to-file before_dl:filename <tmp> --print-to-file after_move:filepath <tmp>` so metadata resolution, downloading, merging, and final path capture occur in **one** `yt-dlp` invocation.
-   - Enables `--concurrent-fragments 4`, and either auto-detected `aria2c` (`-x 8 -s 8 -k 1M --file-allocation=none` when `aria2c` is on `PATH` and proxy is not `socks*`) or native `--buffer-size 64K --http-chunk-size 10M`.
-   - Decodes non-UTF-8 `CP_ACP` subprocess bytes via Win32 `MultiByteToWideChar` on Windows so filenames match UTF-16 filesystem entries.
+   - `-a` / `all` Turbo engine audio streams run `ffmpeg.RemuxAudioToM4A` (`-c:a copy -movflags +faststart`, atomic temp file); fallback `yt-dlp` downloads run `RepairAudioContainer` or single-pass `ExtractAudio`.
+   - `MuxVideoAudio` merges DASH video + audio with `-c copy` via an atomic temp file (overlapping concurrently with `RemuxAudioToM4A` in `all` mode).
+3. **Native Go Turbo Engine & `yt-dlp` Fallback (`internal/downloader`):**
+   - `wbi.go`: pure-stdlib Bilibili WBI MD5 signer (with 30-min key cache), `b23.tv` redirect + `?p=N` parser, parallel `nav` + `view` + `playurl` resolution (~0.2–0.3s), and cross-platform filename sanitizer.
+   - `turbo.go`: 2-tier bounded-concurrency CDN mirror racer (`BaseURL`/`BackupURL` fast path + 12 UPOS mirrors rescue path) and 32-stream HTTP/2 × 2 MiB Range downloader writing directly via `os.File.WriteAt` with per-chunk mirror failover.
+   - `socks5.go`: pure-stdlib HTTP/2 transport builder with RFC 1928/1929 `socks5://` dialer and cached/retried DNS lookup to prevent resolver storms.
+   - `progress.go`: 4-stage `ProgressEvent` telemetry (`resolve` → `cdn` → `download` → `mux`) and Unicode block bar formatter consumed by `cli.NewCLIProgressReporter` (live TTY `\r\x1b[K` bar vs. 10% non-TTY milestones) and `webui` SSE 4-step stepper.
+   - `downloader.go`: delegates `BV`/`av` URLs to `TurboDownloadFn`, falling back seamlessly to single-pass `yt-dlp` (`--print-to-file`, `CP_ACP` Windows CJK decode, ranged HTTP chunking / `aria2c`).
 4. **Loopback Desktop Web UI Security & Cookie Reuse (`internal/webui`, `internal/cookiestore`):**
    - Binds `127.0.0.1:0` only, enforces loopback `Host` header check, exchanges launch token into an `HttpOnly; SameSite=Strict` session cookie, requires `X-Bili-CSRF: 1` on `POST /api/*`, sets `CREATE_NO_WINDOW` on Windows child processes, and auto-exits after all SSE windows close and jobs finish.
    - `EnsureCookie` threads `Uname` directly in `EnsureResult` (single `nav` probe), and `Server` caches verified cookie state keyed by `(cookiePath, mtime, size)` for 5 minutes so starting downloads incurs zero redundant `api.bilibili.com` round-trips.

@@ -31,28 +31,36 @@ import (
 
 // Injectable hooks for unit testing without spawning real yt-dlp/ffmpeg processes.
 var (
-	LookPathFn    = exec.LookPath
-	RunCaptureFn  = defaultRunCapture
-	RunInheritFn  = defaultRunInherit
-	RunStreamFn   = defaultRunStream
-	RepairAudioFn = ffmpeg.RepairAudioContainer
-	ExtractFn     = ffmpeg.ExtractAudio
+	LookPathFn         = exec.LookPath
+	RunCaptureFn       = defaultRunCapture
+	RunInheritFn       = defaultRunInherit
+	RunStreamFn        = defaultRunStream
+	RepairAudioFn      = ffmpeg.RepairAudioContainer
+	ExtractFn          = ffmpeg.ExtractAudio
+	MuxMP4Fn           = ffmpeg.MuxVideoAudio
+	RemuxAudioStreamFn = ffmpeg.RemuxAudioToM4A
+	TurboDownloadFn    = defaultTurboDownload
 )
 
 // DownloadConfig bundles all parameters for a single download invocation.
 type DownloadConfig struct {
-	Mode       string
-	VideoDir   string
-	AudioDir   string
-	CookiePath string
-	Proxy      string
-	Insecure   bool
-	YtDlp      string
-	FFmpegBin  string
-	UseAria2c  bool
-	Referer    string
-	Context    context.Context
-	OnProgress func(line string)
+	Mode            string
+	VideoDir        string
+	AudioDir        string
+	CookiePath      string
+	Proxy           string
+	Insecure        bool
+	YtDlp           string
+	FFmpegBin       string
+	UseAria2c       bool
+	DisableTurbo    bool
+	DisableMirrors  bool
+	TurboStreams    int
+	TurboChunkSize  int64
+	Referer         string
+	Context         context.Context
+	OnProgress      func(line string)
+	OnProgressEvent func(ev ProgressEvent)
 }
 
 // DownloadResult holds the outcome of a download + post-processing operation.
@@ -255,9 +263,16 @@ func lastNonEmptyLine(s string) string {
 	return ""
 }
 
-// Download executes a single-pass yt-dlp download for url (recording the exact
-// output path via --print-to-file) and performs zero-loss audio post-processing.
+// Download executes a Bilibili download for url using the native Go multi-stream
+// HTTP/2 Range + CDN mirror racing engine (falling back automatically to yt-dlp
+// for non-standard URLs) and performs zero-loss audio post-processing.
 func Download(url string, cfg DownloadConfig) DownloadResult {
+	if !cfg.DisableTurbo && TurboDownloadFn != nil {
+		if res, handled := TurboDownloadFn(url, cfg); handled {
+			return res
+		}
+	}
+
 	ytdlp := cfg.YtDlp
 	if ytdlp == "" {
 		ytdlp = FindYtDlp()

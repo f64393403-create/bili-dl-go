@@ -434,6 +434,37 @@ html, body {
   border-color: rgba(0, 174, 236, 0.55);
 }
 
+.stage-stepper {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+
+.stage-step {
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: center;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  transition: all 0.18s ease;
+}
+
+.stage-step.active {
+  color: #fff;
+  background: rgba(0, 174, 236, 0.22);
+  border-color: var(--blue);
+  box-shadow: 0 0 10px rgba(0, 174, 236, 0.25);
+}
+
+.stage-step.done {
+  color: var(--green);
+  background: rgba(46, 204, 113, 0.12);
+  border-color: rgba(46, 204, 113, 0.45);
+}
+
 .progress-top {
   display: flex;
   align-items: center;

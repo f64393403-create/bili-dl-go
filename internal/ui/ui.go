@@ -142,6 +142,23 @@ func Error(text string) {
 	fmt.Fprintln(Stderr, Colorize(text, "red"))
 }
 
+// StatusLine renders an in-place single-line status/progress bar on stderr when
+// connected to an interactive TTY. No-op when stderr is not a TTY.
+func StatusLine(text string) {
+	if !IsStderrTTY() {
+		return
+	}
+	_, _ = fmt.Fprintf(Stderr, "\r\x1b[K%s", Colorize(text, "cyan"))
+}
+
+// ClearStatusLine erases any active in-place TTY status line on stderr.
+func ClearStatusLine() {
+	if !IsStderrTTY() {
+		return
+	}
+	_, _ = io.WriteString(Stderr, "\r\x1b[K")
+}
+
 // Prompt writes the prompt text to stderr and reads one line from Stdin.
 // Returns io.EOF if Stdin reaches EOF before any bytes are read.
 func Prompt(text string) (string, error) {

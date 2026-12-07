@@ -73,6 +73,42 @@
     });
   }
 
+  function renderStageStepper(stageIdx, running) {
+    document.querySelectorAll("#stageStepper .stage-step").forEach((el) => {
+      const idx = Number(el.dataset.stageIdx || 0);
+      el.classList.remove("active", "done");
+      if (!running || !stageIdx) {
+        return;
+      }
+      if (idx < stageIdx) {
+        el.classList.add("done");
+      } else if (idx === stageIdx) {
+        el.classList.add("active");
+      }
+    });
+  }
+
+  function renderJobMetrics(job) {
+    const pct = Number(job.percent || 0);
+    const stg = job.stageLabel ? ` · ${job.stageLabel}` : "";
+    progressTitle.textContent = `正在处理 (${job.current}/${job.total})${stg}`;
+    const meta = [`${pct.toFixed(1)}%`];
+    if (job.transferred) meta.push(job.transferred);
+    if (job.speed) meta.push(job.speed);
+    if (job.eta) meta.push(`剩余 ${job.eta}`);
+    progressStats.textContent = meta.join(" · ");
+    progressFill.style.width = `${Math.min(100, Math.max(0, pct))}%`;
+    const subParts = [];
+    if (job.cdnHost) {
+      subParts.push(`CDN: ${job.cdnHost}` + (job.streams ? ` (${job.streams} 并发流)` : ""));
+    }
+    if (job.currentUrl || job.url) {
+      subParts.push(job.currentUrl || job.url);
+    }
+    progressSub.textContent = subParts.join(" · ");
+    renderStageStepper(Number(job.stageIndex || 0), true);
+  }
+
   function renderState(st) {
     if (!st) return;
     const firstLoad = !appState;
@@ -119,21 +155,16 @@
         progressStats.textContent = "请稍候";
         progressFill.style.width = "100%";
         progressSub.textContent = "正在校验 SHA-256 并安装至本地托管目录";
+        renderStageStepper(0, false);
       } else {
-        const pct = Number(st.job.percent || 0);
-        progressTitle.textContent = `正在下载 (${st.job.current}/${st.job.total})`;
-        const meta = [`${pct.toFixed(1)}%`];
-        if (st.job.speed) meta.push(st.job.speed);
-        if (st.job.eta) meta.push(`剩余 ${st.job.eta}`);
-        progressStats.textContent = meta.join(" · ");
-        progressFill.style.width = `${Math.min(100, Math.max(0, pct))}%`;
-        progressSub.textContent = st.job.currentUrl || "";
+        renderJobMetrics(st.job);
       }
     } else {
       progressTitle.textContent = "空闲就绪";
       progressStats.textContent = "100%";
       progressFill.style.width = "0%";
       progressSub.textContent = `视频目录: ${st.videoDir}`;
+      renderStageStepper(0, false);
     }
 
     $("dirSummaryHint").textContent = st.mode === "a" ? st.audioDir : st.videoDir;
@@ -375,15 +406,8 @@
         } else if (msg.type === "log") {
           appendLog(msg.level, msg.text, msg.ts);
         } else if (msg.type === "progress") {
-          const pct = Number(msg.percent || 0);
           progressPanel.classList.add("running");
-          progressTitle.textContent = `正在下载 (${msg.current}/${msg.total})`;
-          const meta = [`${pct.toFixed(1)}%`];
-          if (msg.speed) meta.push(msg.speed);
-          if (msg.eta) meta.push(`剩余 ${msg.eta}`);
-          progressStats.textContent = meta.join(" · ");
-          progressFill.style.width = `${Math.min(100, Math.max(0, pct))}%`;
-          if (msg.url) progressSub.textContent = msg.url;
+          renderJobMetrics(msg);
         }
       } catch (_) {}
     };
