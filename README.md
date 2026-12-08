@@ -106,7 +106,8 @@ func main() {
 		Mode:     bilidl.ModeAll, // ModeAll ("all"), ModeVideo ("v"), or ModeAudio ("a")
 		VideoDir: "./videos",
 		AudioDir: "./audio",
-		// Optional: CookieFile: "./cookie.txt", CookieText: "SESSDATA=...; bili_jct=...", Proxy: "socks5://127.0.0.1:1080"
+		// Optional: CookieFile: "./cookie.txt", CookieText: "SESSDATA=...; bili_jct=...",
+		//           Proxy: "socks5://127.0.0.1:1080", ForceDirect: true (ignore env proxies)
 		OnProgress: func(ev bilidl.ProgressEvent) {
 			if ev.Done {
 				fmt.Printf("[%d/%d %s] %s\n", ev.StageIndex, ev.StageTotal, ev.StageLabel, ev.Detail)

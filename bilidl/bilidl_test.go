@@ -30,14 +30,21 @@ func setupSDKTest(t *testing.T) string {
 	origMux := downloader.MuxMP4Fn
 	origRemux := downloader.RemuxAudioStreamFn
 	origLook := toolchain.LookPathFn
+	origWD := bilidl.WorkDirFn
 
 	tmpHome := t.TempDir()
+	workDir := filepath.Join(tmpHome, "workdir")
+	_ = os.MkdirAll(workDir, 0o755)
 	paths.HomeDir = func() string { return tmpHome }
+	bilidl.WorkDirFn = func() (string, error) { return workDir, nil }
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpHome, ".config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(tmpHome, ".local", "share"))
 	t.Setenv("XDG_DOWNLOAD_DIR", filepath.Join(tmpHome, "Downloads"))
 	t.Setenv("APPDATA", filepath.Join(tmpHome, "AppData"))
 	t.Setenv("LOCALAPPDATA", filepath.Join(tmpHome, "LocalAppData"))
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+		t.Setenv(k, "")
+	}
 
 	cookiestore.NavProbeFn = func(string) (map[string]any, string) {
 		return map[string]any{
@@ -48,9 +55,11 @@ func setupSDKTest(t *testing.T) string {
 	toolchain.LookPathFn = func(string) (string, error) { return "/usr/bin/ffmpeg", nil }
 	downloader.UPOSMirrors = nil
 	downloader.ResetWBICache()
+	downloader.ResetDNSCache()
 
 	t.Cleanup(func() {
 		paths.HomeDir = origHome
+		bilidl.WorkDirFn = origWD
 		cookiestore.NavProbeFn = origNav
 		downloader.BiliAPIBaseURL = origAPI
 		downloader.UPOSMirrors = origMirrors
@@ -58,6 +67,7 @@ func setupSDKTest(t *testing.T) string {
 		downloader.RemuxAudioStreamFn = origRemux
 		toolchain.LookPathFn = origLook
 		downloader.ResetWBICache()
+		downloader.ResetDNSCache()
 	})
 	return tmpHome
 }
@@ -301,7 +311,36 @@ func TestDownloadAndBatchDownloadEndToEnd(t *testing.T) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 
-	// 5. EnsureFFmpeg error when missing and bootstrap fails on invalid proxy
+	// 5. Working-directory ./cookie.txt automatic pickup + dead ALL_PROXY @env auto-rescue!
+	wd, _ := bilidl.WorkDirFn()
+	_ = os.WriteFile(filepath.Join(wd, "cookie.txt"), []byte("buvid3=wd; SESSDATA=wd_sess; bili_jct=wd_csrf\n"), 0o600)
+	t.Setenv("ALL_PROXY", "socks5://127.0.0.1:1") // Dead local SOCKS5 proxy port left over in shell
+	rescueRes, err := bilidl.Download(context.Background(), "https://www.bilibili.com/video/BV1r3CgzoEkU", bilidl.Options{
+		Mode:              bilidl.ModeAudio,
+		AudioDir:          aDir,
+		DisableCDNMirrors: true,
+		Streams:           2,
+		ChunkSize:         64 * 1024,
+	})
+	if err != nil || !strings.HasSuffix(rescueRes.OutputPath, ".m4a") {
+		t.Fatalf("expected ./cookie.txt pickup + dead ALL_PROXY rescue to succeed, got res=%+v err=%v", rescueRes, err)
+	}
+
+	// ForceDirect bypasses ALL_PROXY without needing retry rescue
+	directRes, err := bilidl.Download(context.Background(), "https://www.bilibili.com/video/BV1r3CgzoEkU", bilidl.Options{
+		Mode:              bilidl.ModeAudio,
+		AudioDir:          aDir,
+		ForceDirect:       true,
+		DisableCDNMirrors: true,
+		Streams:           2,
+		ChunkSize:         64 * 1024,
+	})
+	if err != nil || !strings.HasSuffix(directRes.OutputPath, ".m4a") {
+		t.Fatalf("ForceDirect download failed: res=%+v err=%v", directRes, err)
+	}
+	t.Setenv("ALL_PROXY", "")
+
+	// 6. EnsureFFmpeg error when missing and bootstrap fails on invalid proxy
 	toolchain.LookPathFn = func(string) (string, error) { return "", errors.New("missing") }
 	if _, _, err := bilidl.EnsureFFmpeg("not-a-valid-proxy", false); err == nil {
 		t.Fatal("expected EnsureFFmpeg error when ffmpeg missing and proxy invalid")

@@ -244,7 +244,7 @@ func NewServer(cfg Config) (*Server, error) {
 		proxy = *fileCfg.Proxy
 		explicitEmpty = (*fileCfg.Proxy == "")
 	default:
-		proxy = firstNonEmptyEnv("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+		proxy = firstNonEmptyEnv("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
 	}
 
 	insecure := false

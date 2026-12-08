@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/f64393403-create/bili-dl-go/internal/config"
@@ -216,5 +217,117 @@ func TestBangumiPGCEpisodeAndFFmpeglessFallbacks(t *testing.T) {
 	})
 	if resMuxFail.Success || !hasSubMsg(resMuxFail.Messages, "混流失败") {
 		t.Fatalf("expected mux failure reported, got %+v", resMuxFail)
+	}
+}
+
+func TestAPIRetryHTTP11FallbackCompactCookiesAndEnvTransport(t *testing.T) {
+	resetDownloaderHooks(t)
+	origAPI := downloader.BiliAPIBaseURL
+	origMirrors := downloader.UPOSMirrors
+	t.Cleanup(func() {
+		downloader.BiliAPIBaseURL = origAPI
+		downloader.UPOSMirrors = origMirrors
+		downloader.ResetWBICache()
+		downloader.ResetDNSCache()
+	})
+	downloader.ResetWBICache()
+	downloader.ResetDNSCache()
+	downloader.UPOSMirrors = nil
+
+	// Verify @env proxy transport & FlushDNSCache helpers
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+	if got := downloader.ResolveEnvProxy(); got != "http://127.0.0.1:7890" {
+		t.Fatalf("ResolveEnvProxy() = %q", got)
+	}
+	trEnv, err := downloader.BuildHTTPTransport("@env", true)
+	if err != nil || trEnv.Proxy == nil {
+		t.Fatalf("expected @env transport with Proxy func, err=%v", err)
+	}
+	h11 := downloader.NewHTTP11FallbackClient(trEnv)
+	if h11 == nil {
+		t.Fatal("expected non-nil HTTP/1.1 fallback client")
+	}
+	trEnv.CloseIdleConnections()
+	t.Setenv("HTTPS_PROXY", "")
+	downloader.FlushDNSCache("api.bilibili.com:443")
+
+	payload := make([]byte, 64*1024)
+	cdn := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveRangePayload(w, r, payload)
+	}))
+	defer cdn.Close()
+
+	// TLS API server fails first 2 view attempts (502, 503) to exercise:
+	// Attempt 0 (HTTP/2) -> Attempt 1 (HTTP/1.1 fallback) -> Attempt 2 (HTTP/1.1 + compactAuthCookieHeader)!
+	var viewAttempts atomic.Int32
+	var lastViewCookie string
+	var lastViewProto string
+	tlsAPI := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/x/web-interface/nav"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"wbi_img": map[string]any{
+						"img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+						"sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
+					},
+				},
+			})
+		case strings.HasPrefix(r.URL.Path, "/x/web-interface/view"):
+			n := viewAttempts.Add(1)
+			if n == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			if n == 2 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			lastViewCookie = r.Header.Get("Cookie")
+			lastViewProto = r.Proto
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"bvid": "BV1r3CgzoEkU", "title": "Retry_OK", "cid": 334455},
+			})
+		case strings.HasPrefix(r.URL.Path, "/x/player/wbi/playurl"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"dash": map[string]any{
+						"audio": []map[string]any{
+							{"id": 30280, "codecs": "mp4a.40.2", "bandwidth": 192000, "base_url": cdn.URL + "/a.m4s"},
+						},
+					},
+				},
+			})
+		}
+	}))
+	defer tlsAPI.Close()
+	downloader.BiliAPIBaseURL = tlsAPI.URL
+
+	tmp := t.TempDir()
+	ck := filepath.Join(tmp, "cookies_bilibili.txt")
+	_ = os.WriteFile(ck, []byte(strings.Join([]string{
+		"# Netscape HTTP Cookie File",
+		".bilibili.com\tTRUE\t/\tFALSE\t0\tSESSDATA\tsess_ok",
+		".bilibili.com\tTRUE\t/\tFALSE\t0\tbmg_af_sc\t{\"bloated\":1}",
+	}, "\n")), 0o600)
+
+	res := downloader.Download("https://www.bilibili.com/video/BV1r3CgzoEkU", downloader.DownloadConfig{
+		Mode:           "a",
+		VideoDir:       tmp,
+		AudioDir:       tmp,
+		CookiePath:     ck,
+		Insecure:       true,
+		DisableMirrors: true,
+		TurboStreams:   2,
+		TurboChunkSize: 64 * 1024,
+	})
+	if !res.Success {
+		t.Fatalf("expected 3rd-attempt HTTP/1.1 + compact-cookie retry to succeed, got %+v", res)
+	}
+	if lastViewProto != "HTTP/1.1" || strings.Contains(lastViewCookie, "bmg_af_sc") || !strings.Contains(lastViewCookie, "SESSDATA=sess_ok") {
+		t.Fatalf("expected HTTP/1.1 with compact cookie header on attempt 3, got proto=%q cookie=%q", lastViewProto, lastViewCookie)
 	}
 }

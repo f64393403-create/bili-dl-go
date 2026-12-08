@@ -143,7 +143,7 @@ func MergeSettings(args ParsedArgs, cfg settings.Settings) Options {
 		// Preserves explicit proxy = "" from config.toml (blocks env fallback).
 		proxy = *cfg.Proxy
 	default:
-		proxy = firstNonEmptyEnv("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+		proxy = firstNonEmptyEnv("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
 	}
 
 	insecure := false

@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-08
+
+### Fixed
+
+- **Bilibili API & Transport Resilience (`internal/downloader`, `bilidl`)**:
+  - Replaced single-IP DNS pinning and blocking `AAAA` lookups with fast
+    non-blocking IPv4-first + IPv6 multi-IP connect failover (`3.5s` per-IP
+    budget + working-IP cache promotion) to eliminate `api.bilibili.com`
+    `context deadline exceeded` errors on broken `AAAA` routers or blackholed
+    Anycast nodes.
+  - Added 3-tier progressive API retries in `biliAPIGet` (`HTTP/2` →
+    `DNS cache flush + HTTP/1.1 TLS ALPN fallback` → `compact core auth cookies`)
+    to recover transparently from middlebox/TUN HTTP/2 stalls and transient drops.
+  - Unified `bilidl` SDK proxy precedence (`Options.ForceDirect > Options.Proxy >
+    config.toml > HTTPS_PROXY/HTTP_PROXY/ALL_PROXY > direct`) with automatic
+    direct-connection rescue when an implicit environment proxy is unreachable
+    on Bilibili.
+  - Added automatic working-directory `./cookie.txt` freshness pickup in
+    `bilidl.EnsureCookie("")` / `bilidl.Download` when `CookieDir` is unset.
+
 ## [0.3.1] - 2026-12-08
 
 ### Added

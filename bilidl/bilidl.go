@@ -35,6 +35,7 @@ import (
 	"github.com/f64393403-create/bili-dl-go/internal/cookiestore"
 	"github.com/f64393403-create/bili-dl-go/internal/downloader"
 	"github.com/f64393403-create/bili-dl-go/internal/paths"
+	"github.com/f64393403-create/bili-dl-go/internal/settings"
 	"github.com/f64393403-create/bili-dl-go/internal/toolchain"
 )
 
@@ -64,6 +65,9 @@ const (
 
 // ErrCookieNotReady is returned when no valid Bilibili login cookie could be found or imported.
 var ErrCookieNotReady = errors.New("bilidl: Bilibili cookie not found or expired")
+
+// WorkDirFn returns the working directory checked for ./cookie.txt when CookieDir is empty.
+var WorkDirFn = os.Getwd
 
 // Message represents a structured diagnostic log emitted during cookie,
 // toolchain, or download execution.
@@ -117,8 +121,10 @@ type Options struct {
 	CookieDir  string
 
 	// Network settings.
-	Proxy    string // Optional http://, https://, or socks5:// proxy URL
-	Insecure bool   // Skip TLS certificate verification
+	// Precedence: ForceDirect > Proxy > config.toml > HTTPS_PROXY/HTTP_PROXY/ALL_PROXY > direct.
+	Proxy       string // Optional http://, https://, or socks5:// proxy URL
+	ForceDirect bool   // Ignore config.toml and environment proxy variables
+	Insecure    bool   // Skip TLS certificate verification
 
 	// FFmpeg and native engine tuning.
 	FFmpegBin         string // Optional explicit path to ffmpeg binary
@@ -191,8 +197,15 @@ func EnsureFFmpeg(proxy string, insecure bool) (string, []Message, error) {
 
 // EnsureCookie checks (and if needed auto-discovers and normalizes) a Bilibili
 // cookie inside cookieDir (or DefaultConfigDir() when cookieDir is empty).
+// When cookieDir is empty and a newer ./cookie.txt exists in the current working
+// directory, it is automatically imported and validated first.
 func EnsureCookie(cookieDir string) (CookieStatus, error) {
 	dir := paths.ExpandUser(strings.TrimSpace(cookieDir))
+	if dir == "" {
+		if st, ok := maybeSyncWorkingDirCookie(); ok {
+			return st, nil
+		}
+	}
 	ens := cookiestore.EnsureCookie(dir)
 	st := CookieStatus{
 		Ready:      ens.Ready,
@@ -248,6 +261,89 @@ func ImportCookieFile(filePath, cookieDir string) (CookieStatus, error) {
 	return ImportCookieText(string(raw), filepath.Base(expanded), cookieDir)
 }
 
+type effectiveConfig struct {
+	mode      string
+	videoDir  string
+	audioDir  string
+	cookieDir string
+	dlProxy   string
+	tcProxy   string
+	insecure  bool
+}
+
+func resolveEffectiveOptions(opts Options) (effectiveConfig, error) {
+	fileCfg, _ := settings.Load(paths.ConfigFilePath())
+
+	mode := string(opts.Mode)
+	if mode == "" && fileCfg.Mode != nil && *fileCfg.Mode != "" {
+		mode = *fileCfg.Mode
+	}
+	if mode == "" {
+		mode = string(ModeAll)
+	}
+	if !config.IsValidMode(mode) {
+		return effectiveConfig{}, fmt.Errorf("bilidl: invalid download mode %q (valid: all, v, a)", mode)
+	}
+
+	videoDir := paths.ExpandUser(strings.TrimSpace(opts.VideoDir))
+	if videoDir == "" && fileCfg.VideoDir != nil && *fileCfg.VideoDir != "" {
+		videoDir = *fileCfg.VideoDir
+	}
+	if videoDir == "" {
+		videoDir = paths.DefaultVideoDir()
+	}
+
+	audioDir := paths.ExpandUser(strings.TrimSpace(opts.AudioDir))
+	if audioDir == "" && fileCfg.AudioDir != nil && *fileCfg.AudioDir != "" {
+		audioDir = *fileCfg.AudioDir
+	}
+	if audioDir == "" {
+		if opts.VideoDir != "" && mode == string(ModeAudio) {
+			audioDir = videoDir
+		} else {
+			audioDir = paths.DefaultAudioDir()
+		}
+	}
+
+	cookieDir := paths.ExpandUser(strings.TrimSpace(opts.CookieDir))
+	if cookieDir == "" && fileCfg.CookieDir != nil && *fileCfg.CookieDir != "" {
+		cookieDir = *fileCfg.CookieDir
+	}
+
+	insecure := opts.Insecure
+	if !insecure && fileCfg.Insecure != nil {
+		insecure = *fileCfg.Insecure
+	}
+
+	var dlProxy, tcProxy string
+	switch {
+	case opts.ForceDirect:
+		dlProxy, tcProxy = "", ""
+	case strings.TrimSpace(opts.Proxy) != "":
+		p := strings.TrimSpace(opts.Proxy)
+		dlProxy, tcProxy = p, p
+	case fileCfg.Proxy != nil:
+		// Preserves explicit proxy = "" from config.toml (blocks env proxy fallback).
+		p := strings.TrimSpace(*fileCfg.Proxy)
+		dlProxy, tcProxy = p, p
+	default:
+		if envP := downloader.ResolveEnvProxy(); envP != "" {
+			dlProxy = "@env"
+			tcProxy = envP
+		}
+	}
+
+	return effectiveConfig{
+		mode:      mode,
+		videoDir:  videoDir,
+		audioDir:  audioDir,
+		cookieDir: cookieDir,
+		dlProxy:   dlProxy,
+		tcProxy:   tcProxy,
+		insecure:  insecure,
+	}, nil
+}
+
 // Download resolves and downloads a single Bilibili URL (BV, av, ?p=N, b23.tv,
 // or Bangumi ep/ss) according to opts.
 func Download(ctx context.Context, rawURL string, opts Options) (Result, error) {
@@ -259,28 +355,14 @@ func Download(ctx context.Context, rawURL string, opts Options) (Result, error) 
 		return Result{}, errors.New("bilidl: empty Bilibili URL")
 	}
 
-	mode := string(opts.Mode)
-	if mode == "" {
-		mode = string(ModeAll)
-	}
-	if !config.IsValidMode(mode) {
-		return Result{URL: u}, fmt.Errorf("bilidl: invalid download mode %q (valid: all, v, a)", mode)
+	eff, err := resolveEffectiveOptions(opts)
+	if err != nil {
+		return Result{URL: u}, err
 	}
 
-	videoDir := paths.ExpandUser(strings.TrimSpace(opts.VideoDir))
-	if videoDir == "" {
-		videoDir = paths.DefaultVideoDir()
-	}
-	audioDir := paths.ExpandUser(strings.TrimSpace(opts.AudioDir))
-	if audioDir == "" {
-		if opts.VideoDir != "" && mode == string(ModeAudio) {
-			audioDir = videoDir
-		} else {
-			audioDir = paths.DefaultAudioDir()
-		}
-	}
-
-	cookiePath, cleanupCookie, cookieMsgs, err := resolveCookiePath(opts)
+	cookieOpts := opts
+	cookieOpts.CookieDir = eff.cookieDir
+	cookiePath, cleanupCookie, cookieMsgs, err := resolveCookiePath(cookieOpts)
 	if err != nil {
 		return Result{URL: u, Messages: cookieMsgs}, err
 	}
@@ -296,8 +378,8 @@ func Download(ctx context.Context, rawURL string, opts Options) (Result, error) 
 		ffmpegBin = toolchain.FindFFmpeg()
 		if ffmpegBin == "" && !opts.SkipAutoFFmpeg {
 			res := toolchain.BootstrapFFmpeg(toolchain.Options{
-				Proxy:    opts.Proxy,
-				Insecure: opts.Insecure,
+				Proxy:    eff.tcProxy,
+				Insecure: eff.insecure,
 			}, false)
 			ffmpegBin = res.Path
 			allMsgs = append(allMsgs, fromInternalMessages(res.Messages)...)
@@ -305,12 +387,12 @@ func Download(ctx context.Context, rawURL string, opts Options) (Result, error) 
 	}
 
 	dlCfg := downloader.DownloadConfig{
-		Mode:           mode,
-		VideoDir:       videoDir,
-		AudioDir:       audioDir,
+		Mode:           eff.mode,
+		VideoDir:       eff.videoDir,
+		AudioDir:       eff.audioDir,
 		CookiePath:     cookiePath,
-		Proxy:          opts.Proxy,
-		Insecure:       opts.Insecure,
+		Proxy:          eff.dlProxy,
+		Insecure:       eff.insecure,
 		FFmpegBin:      ffmpegBin,
 		DisableMirrors: opts.DisableCDNMirrors,
 		TurboStreams:   opts.Streams,
@@ -331,9 +413,9 @@ func Download(ctx context.Context, rawURL string, opts Options) (Result, error) 
 		OutputPath: dlRes.OutputPath,
 		Messages:   allMsgs,
 	}
-	if dlRes.Success && mode == string(ModeAll) && dlRes.OutputPath != "" {
+	if dlRes.Success && eff.mode == string(ModeAll) && dlRes.OutputPath != "" {
 		stem := strings.TrimSuffix(filepath.Base(dlRes.OutputPath), filepath.Ext(dlRes.OutputPath))
-		candidateM4A := filepath.Join(audioDir, stem+".m4a")
+		candidateM4A := filepath.Join(eff.audioDir, stem+".m4a")
 		if fi, statErr := os.Stat(candidateM4A); statErr == nil && !fi.IsDir() && fi.Size() > 0 {
 			out.AudioPath = candidateM4A
 		}
@@ -435,6 +517,48 @@ func BatchDownload(ctx context.Context, urls []string, jobs int, opts Options) (
 	wg.Wait()
 
 	return results, errors.Join(errs...)
+}
+
+func maybeSyncWorkingDirCookie() (CookieStatus, bool) {
+	if WorkDirFn == nil {
+		return CookieStatus{}, false
+	}
+	wd, err := WorkDirFn()
+	if err != nil || wd == "" {
+		return CookieStatus{}, false
+	}
+	destPath := cookiestore.BiliCookiePath("")
+	destFi, destErr := os.Stat(destPath)
+
+	for _, name := range []string{"cookie.txt", config.BiliCookieFilename} {
+		cand := filepath.Join(wd, name)
+		if filepath.Clean(cand) == filepath.Clean(destPath) {
+			continue
+		}
+		fi, statErr := os.Stat(cand)
+		if statErr != nil || fi.IsDir() || fi.Size() == 0 {
+			continue
+		}
+		// Only auto-import when default cookies_bilibili.txt is missing or older than ./cookie.txt.
+		if destErr == nil && !fi.ModTime().After(destFi.ModTime()) {
+			continue
+		}
+		lines := cookiesource.ReadLines(cand)
+		hasBili := false
+		for _, l := range lines {
+			if cookiesource.IsBiliLine(l) {
+				hasBili = true
+				break
+			}
+		}
+		if !hasBili {
+			continue
+		}
+		if st, impErr := ImportCookieFile(cand, ""); impErr == nil && st.Ready {
+			return st, true
+		}
+	}
+	return CookieStatus{}, false
 }
 
 func resolveCookiePath(opts Options) (cookiePath string, cleanup func(), msgs []Message, err error) {

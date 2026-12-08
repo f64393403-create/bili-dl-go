@@ -616,7 +616,9 @@ func runNativeDownload(rawURL string, cfg DownloadConfig) DownloadResult {
 			Messages: []config.Message{{Level: "error", Text: fmt.Sprintf("[失败] 网络传输初始化失败: %v", err)}},
 		}
 	}
-	defer tr.CloseIdleConnections()
+	defer func() {
+		tr.CloseIdleConnections()
+	}()
 	client := &http.Client{Transport: tr}
 
 	ref, ok := ParseBiliVideoRef(ctx, rawURL, client)
@@ -650,6 +652,22 @@ func runNativeDownload(rawURL string, cfg DownloadConfig) DownloadResult {
 
 	cookieHdr := cookieHeaderFromNetscape(cfg.CookiePath)
 	media, err := ResolveBiliMedia(ctx, client, ref, cfg.Mode, cfg.FFmpegBin != "", cookieHdr, referer)
+	if err != nil && cfg.Proxy == "@env" && ResolveEnvProxy() != "" && ctx.Err() == nil {
+		// Implicit environment proxy failed/timed out reaching Bilibili (e.g. a closed
+		// or GitHub-only proxy left in HTTPS_PROXY); fall back to direct connection.
+		if directTr, dErr := BuildHTTPTransport("", cfg.Insecure); dErr == nil {
+			directClient := &http.Client{Transport: directTr}
+			if m2, err2 := ResolveBiliMedia(ctx, directClient, ref, cfg.Mode, cfg.FFmpegBin != "", cookieHdr, referer); err2 == nil {
+				tr.CloseIdleConnections()
+				tr = directTr
+				client = directClient
+				media = m2
+				err = nil
+			} else {
+				directTr.CloseIdleConnections()
+			}
+		}
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return DownloadResult{

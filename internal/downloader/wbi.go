@@ -147,8 +147,33 @@ func resolveShortURL(ctx context.Context, shortURL string, client *http.Client) 
 	return "", errors.New("no redirect location")
 }
 
+var coreAuthCookies = map[string]struct{}{
+	"SESSDATA":          {},
+	"bili_jct":          {},
+	"DedeUserID":        {},
+	"DedeUserID__ckMd5": {},
+	"buvid3":            {},
+	"buvid4":            {},
+	"buvid_fp":          {},
+	"b_nut":             {},
+	"bili_ticket":       {},
+	"_uuid":             {},
+	"sid":               {},
+	"CURRENT_FNVAL":     {},
+	"CURRENT_QUALITY":   {},
+}
+
+func cleanHeaderValue(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+}
+
 // cookieHeaderFromNetscape reads cookies_bilibili.txt into a single HTTP Cookie
-// header string ("k1=v1; k2=v2").
+// header string ("k1=v1; k2=v2") stripped of any control octets.
 func cookieHeaderFromNetscape(path string) string {
 	if path == "" {
 		return ""
@@ -165,10 +190,36 @@ func cookieHeaderFromNetscape(path string) string {
 		}
 		fields := strings.Split(line, "\t")
 		if len(fields) >= 7 && fields[5] != "" {
-			pairs = append(pairs, fields[5]+"="+fields[6])
+			k := cleanHeaderValue(strings.TrimSpace(fields[5]))
+			v := cleanHeaderValue(strings.TrimSpace(fields[6]))
+			if k != "" {
+				pairs = append(pairs, k+"="+v)
+			}
 		}
 	}
 	return strings.Join(pairs, "; ")
+}
+
+func compactAuthCookieHeader(cookieHdr string) string {
+	if cookieHdr == "" {
+		return ""
+	}
+	var kept []string
+	for _, seg := range strings.Split(cookieHdr, ";") {
+		seg = strings.TrimSpace(seg)
+		name, val, ok := strings.Cut(seg, "=")
+		if !ok {
+			continue
+		}
+		name = strings.TrimSpace(name)
+		if _, isCore := coreAuthCookies[name]; isCore {
+			kept = append(kept, name+"="+strings.TrimSpace(val))
+		}
+	}
+	if len(kept) == 0 {
+		return cookieHdr
+	}
+	return strings.Join(kept, "; ")
 }
 
 func stemFromWBIURL(u string) string {
@@ -229,26 +280,93 @@ func SignWBI(params map[string]string, imgKey, subKey string, nowUnix int64) str
 }
 
 func biliAPIGet(ctx context.Context, client *http.Client, endpoint, cookieHdr, referer string) ([]byte, error) {
-	rctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(rctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, err
+	var targetHost string
+	if u, err := url.Parse(endpoint); err == nil {
+		targetHost = u.Hostname()
 	}
-	req.Header.Set("User-Agent", config.UserAgent)
-	req.Header.Set("Referer", referer)
-	if cookieHdr != "" {
-		req.Header.Set("Cookie", cookieHdr)
+
+	timeouts := [3]time.Duration{10 * time.Second, 12 * time.Second, 15 * time.Second}
+	var h11Client *http.Client
+	defer func() {
+		if h11Client != nil {
+			if tr, ok := h11Client.Transport.(*http.Transport); ok {
+				tr.CloseIdleConnections()
+			}
+		}
+	}()
+
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+
+		activeClient := client
+		activeCookies := cookieHdr
+		if attempt >= 1 {
+			FlushDNSCache(targetHost)
+			if strings.HasPrefix(strings.ToLower(endpoint), "https://") {
+				if h11Client == nil {
+					baseTr, _ := client.Transport.(*http.Transport)
+					h11Client = NewHTTP11FallbackClient(baseTr)
+				}
+				activeClient = h11Client
+			}
+			if attempt >= 2 {
+				activeCookies = compactAuthCookieHeader(cookieHdr)
+			}
+		}
+
+		rctx, cancel := context.WithTimeout(ctx, timeouts[attempt])
+		req, err := http.NewRequestWithContext(rctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		req.Header.Set("User-Agent", config.UserAgent)
+		req.Header.Set("Referer", referer)
+		req.Header.Set("Accept", "application/json, text/plain, */*")
+		if activeCookies != "" {
+			req.Header.Set("Cookie", activeCookies)
+		}
+
+		resp, err := activeClient.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			time.Sleep(time.Duration(attempt+1) * 120 * time.Millisecond)
+			continue
+		}
+
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			code := resp.StatusCode
+			_ = resp.Body.Close()
+			cancel()
+			lastErr = fmt.Errorf("HTTP %d", code)
+			// Retry transient 5xx / 429 / 412 statuses; return permanent 4xx immediately.
+			if code == http.StatusTooManyRequests || code == http.StatusPreconditionFailed || code >= 500 {
+				time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
+				continue
+			}
+			return nil, lastErr
+		}
+
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		cancel()
+		if readErr == nil {
+			return body, nil
+		}
+		lastErr = readErr
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		time.Sleep(time.Duration(attempt+1) * 120 * time.Millisecond)
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	return io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	return nil, lastErr
 }
 
 func fetchWBIKeys(ctx context.Context, client *http.Client, apiBase, cookieHdr, referer string) (string, string, error) {

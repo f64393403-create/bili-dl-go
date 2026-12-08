@@ -9,7 +9,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,7 +19,7 @@ import (
 )
 
 type dnsCacheEntry struct {
-	ip      string
+	ips     []string
 	expires time.Time
 }
 
@@ -26,76 +28,218 @@ var (
 	dnsCache = make(map[string]dnsCacheEntry)
 )
 
-func resolveHostCached(ctx context.Context, host string) (string, error) {
+// FlushDNSCache removes a single host from the in-memory DNS cache so retries
+// re-resolve fresh addresses.
+func FlushDNSCache(host string) {
+	if host == "" {
+		return
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	dnsMu.Lock()
+	delete(dnsCache, strings.ToLower(host))
+	dnsMu.Unlock()
+}
+
+// ResetDNSCache clears all cached DNS entries.
+func ResetDNSCache() {
+	dnsMu.Lock()
+	dnsCache = make(map[string]dnsCacheEntry)
+	dnsMu.Unlock()
+}
+
+func promoteCachedIP(host, workingIP string) {
+	key := strings.ToLower(host)
+	dnsMu.Lock()
+	defer dnsMu.Unlock()
+	ent, ok := dnsCache[key]
+	if !ok || len(ent.ips) <= 1 || ent.ips[0] == workingIP {
+		return
+	}
+	reordered := make([]string, 0, len(ent.ips))
+	reordered = append(reordered, workingIP)
+	for _, ip := range ent.ips {
+		if ip != workingIP {
+			reordered = append(reordered, ip)
+		}
+	}
+	ent.ips = reordered
+	dnsCache[key] = ent
+}
+
+// resolveHostCached resolves host into an ordered list of candidate IPs (IPv4
+// first, then IPv6) without blocking on routers that drop IPv6 AAAA queries.
+func resolveHostCached(ctx context.Context, host string) ([]string, error) {
 	if net.ParseIP(host) != nil {
-		return host, nil
+		return []string{host}, nil
 	}
 	key := strings.ToLower(host)
 	now := time.Now()
 
 	dnsMu.Lock()
-	if ent, ok := dnsCache[key]; ok && now.Before(ent.expires) {
+	if ent, ok := dnsCache[key]; ok && len(ent.ips) > 0 && now.Before(ent.expires) {
+		cp := append([]string(nil), ent.ips...)
 		dnsMu.Unlock()
-		return ent.ip, nil
+		return cp, nil
 	}
 	dnsMu.Unlock()
 
-	var addrs []net.IPAddr
-	var err error
-	for attempt := 0; attempt < 3; attempt++ {
-		lctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		addrs, err = net.DefaultResolver.LookupIPAddr(lctx, host)
+	var ips []string
+	var lastErr error
+
+	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		lctx, cancel := context.WithTimeout(ctx, 2200*time.Millisecond)
+		type lookupRes struct {
+			addrs []netip.Addr
+			err   error
+		}
+		v4Ch := make(chan lookupRes, 1)
+		v6Ch := make(chan lookupRes, 1)
+
+		go func() {
+			a, e := net.DefaultResolver.LookupNetIP(lctx, "ip4", host)
+			v4Ch <- lookupRes{addrs: a, err: e}
+		}()
+		go func() {
+			a, e := net.DefaultResolver.LookupNetIP(lctx, "ip6", host)
+			v6Ch <- lookupRes{addrs: a, err: e}
+		}()
+
+		var v4, v6 lookupRes
+		select {
+		case v4 = <-v4Ch:
+			if len(v4.addrs) > 0 {
+				// IPv4 succeeded: collect IPv6 only if it arrives within 60ms so broken
+				// AAAA DNS forwarders never stall request startup.
+				select {
+				case v6 = <-v6Ch:
+				case <-time.After(60 * time.Millisecond):
+				}
+			} else {
+				v6 = <-v6Ch
+			}
+		case v6 = <-v6Ch:
+			v4 = <-v4Ch
+		}
 		cancel()
-		if err == nil && len(addrs) > 0 {
+
+		seen := make(map[string]struct{})
+		for _, a := range v4.addrs {
+			s := a.Unmap().String()
+			if _, ok := seen[s]; !ok {
+				seen[s] = struct{}{}
+				ips = append(ips, s)
+			}
+		}
+		for _, a := range v6.addrs {
+			s := a.String()
+			if _, ok := seen[s]; !ok {
+				seen[s] = struct{}{}
+				ips = append(ips, s)
+			}
+		}
+		if len(ips) > 0 {
 			break
 		}
-		time.Sleep(time.Duration(attempt+1) * 60 * time.Millisecond)
-	}
-	if err != nil || len(addrs) == 0 {
-		if err == nil {
-			err = fmt.Errorf("无法解析域名 %s", host)
+		if v4.err != nil {
+			lastErr = v4.err
+		} else if v6.err != nil {
+			lastErr = v6.err
 		}
-		return "", err
+		time.Sleep(50 * time.Millisecond)
 	}
 
-	// Prefer IPv4 when available to avoid broken dual-stack IPv6 routes, falling back to first IP.
-	chosen := addrs[0].IP.String()
-	for _, a := range addrs {
-		if a.IP.To4() != nil {
-			chosen = a.IP.String()
-			break
+	if len(ips) == 0 {
+		if lastErr == nil {
+			lastErr = fmt.Errorf("无法解析域名 %s", host)
 		}
+		return nil, lastErr
 	}
 
 	dnsMu.Lock()
-	dnsCache[key] = dnsCacheEntry{ip: chosen, expires: now.Add(5 * time.Minute)}
+	dnsCache[key] = dnsCacheEntry{ips: append([]string(nil), ips...), expires: now.Add(5 * time.Minute)}
 	dnsMu.Unlock()
-	return chosen, nil
+	return ips, nil
+}
+
+// ResolveEnvProxy returns the first configured proxy URL from standard proxy
+// environment variables (HTTPS_PROXY, HTTP_PROXY, ALL_PROXY and lowercase variants).
+func ResolveEnvProxy() string {
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // BuildHTTPTransport constructs an HTTP/2-capable *http.Transport honoring
 // direct connections, HTTP/HTTPS proxies, and SOCKS5/SOCKS5H proxies using only
-// the Go standard library, with cached/retried DNS resolution to prevent DNS storms.
+// the Go standard library, with multi-IP failover and non-blocking DNS caching.
 func BuildHTTPTransport(proxyStr string, insecure bool) (*http.Transport, error) {
 	baseDialer := &net.Dialer{
-		Timeout:   8 * time.Second,
-		KeepAlive: 30 * time.Second,
+		Timeout:       6 * time.Second,
+		KeepAlive:     30 * time.Second,
+		FallbackDelay: 250 * time.Millisecond,
 	}
 
-	cachedDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+	multiIPDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
-		if err == nil {
-			if ip, rerr := resolveHostCached(ctx, host); rerr == nil {
-				addr = net.JoinHostPort(ip, port)
-			}
+		if err != nil || net.ParseIP(host) != nil {
+			return baseDialer.DialContext(ctx, network, addr)
 		}
-		return baseDialer.DialContext(ctx, network, addr)
+
+		ips, rerr := resolveHostCached(ctx, host)
+		if rerr != nil || len(ips) == 0 {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return baseDialer.DialContext(ctx, network, addr)
+		}
+
+		limit := len(ips)
+		if limit > 4 {
+			limit = 4
+		}
+		var lastErr error
+		for i := 0; i < limit; i++ {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			perIPTimeout := 3500 * time.Millisecond
+			if limit == 1 {
+				perIPTimeout = 6 * time.Second
+			}
+			ipCtx, cancel := context.WithTimeout(ctx, perIPTimeout)
+			conn, derr := baseDialer.DialContext(ipCtx, network, net.JoinHostPort(ips[i], port))
+			cancel()
+			if derr == nil {
+				if i > 0 {
+					promoteCachedIP(host, ips[i])
+				}
+				return conn, nil
+			}
+			lastErr = derr
+		}
+
+		FlushDNSCache(host)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if conn, derr := baseDialer.DialContext(ctx, network, addr); derr == nil {
+			return conn, nil
+		}
+		return nil, lastErr
 	}
 
 	tr := &http.Transport{
-		DialContext:           cachedDial,
+		DialContext:           multiIPDial,
 		TLSHandshakeTimeout:   8 * time.Second,
-		ResponseHeaderTimeout: 12 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 		IdleConnTimeout:       60 * time.Second,
 		DisableCompression:    true,
@@ -113,6 +257,23 @@ func BuildHTTPTransport(proxyStr string, insecure bool) (*http.Transport, error)
 	p := strings.TrimSpace(proxyStr)
 	if p == "" {
 		return tr, nil
+	}
+
+	// Special sentinel "@env" uses Go's http.ProxyFromEnvironment (respecting NO_PROXY)
+	// for HTTP/HTTPS proxies, or falls back to SOCKS5 when ALL_PROXY/HTTPS_PROXY is socks5://.
+	if p == "@env" {
+		envP := ResolveEnvProxy()
+		if envP == "" {
+			return tr, nil
+		}
+		if u, parseErr := url.Parse(envP); parseErr == nil {
+			sc := strings.ToLower(u.Scheme)
+			if sc == "http" || sc == "https" {
+				tr.Proxy = http.ProxyFromEnvironment
+				return tr, nil
+			}
+		}
+		p = envP
 	}
 
 	u, err := url.Parse(p)
@@ -142,6 +303,35 @@ func BuildHTTPTransport(proxyStr string, insecure bool) (*http.Transport, error)
 	}
 
 	return tr, nil
+}
+
+// NewHTTP11FallbackClient returns an *http.Client sharing base's DialContext and
+// Proxy configuration but forcing HTTP/1.1 over TLS (disabling HTTP/2 ALPN).
+// This defeats middleboxes, TUN drivers, or MTU blackholes that stall HTTP/2 frames.
+func NewHTTP11FallbackClient(base *http.Transport) *http.Client {
+	var tlsCfg *tls.Config
+	if base != nil && base.TLSClientConfig != nil {
+		tlsCfg = base.TLSClientConfig.Clone()
+	} else {
+		tlsCfg = &tls.Config{}
+	}
+	tlsCfg.NextProtos = []string{"http/1.1"}
+
+	tr := &http.Transport{
+		TLSHandshakeTimeout:   8 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		IdleConnTimeout:       30 * time.Second,
+		DisableCompression:    true,
+		ForceAttemptHTTP2:     false,
+		TLSClientConfig:       tlsCfg,
+		TLSNextProto:          make(map[string]func(string, *tls.Conn) http.RoundTripper),
+	}
+	if base != nil {
+		tr.DialContext = base.DialContext
+		tr.Proxy = base.Proxy
+	}
+	return &http.Client{Transport: tr}
 }
 
 // dialSOCKS5 implements an RFC 1928 / RFC 1929 SOCKS5 client handshake with
