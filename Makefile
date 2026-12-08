@@ -2,16 +2,22 @@
 
 BINARY := bili-dl
 GUI_BINARY := bili-dl-gui
+PKG_CONFIG := github.com/f64393403-create/bili-dl-go/internal/config
+VERSION ?= $(shell git describe --tags --exact-match 2>/dev/null | sed 's/^v//')
+ifneq ($(strip $(VERSION)),)
+  LDFLAGS_VER := -X $(PKG_CONFIG).Version=$(VERSION)
+endif
+LDFLAGS := -s -w $(LDFLAGS_VER)
 
 build:
-	go build -trimpath -ldflags="-s -w" -o $(BINARY) ./cmd/bili-dl
+	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o $(BINARY) ./cmd/bili-dl
 
 build-gui:
-	go build -trimpath -ldflags="-s -w" -o $(GUI_BINARY) ./cmd/bili-dl-gui
+	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o $(GUI_BINARY) ./cmd/bili-dl-gui
 
 build-windows:
-	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o $(BINARY).exe ./cmd/bili-dl
-	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o $(GUI_BINARY).exe ./cmd/bili-dl-gui
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="$(LDFLAGS)" -o $(BINARY).exe ./cmd/bili-dl
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="$(LDFLAGS) -H=windowsgui" -o $(GUI_BINARY).exe ./cmd/bili-dl-gui
 
 test:
 	go test -race ./...
@@ -22,6 +28,8 @@ coverage:
 
 vet:
 	go vet ./...
+	GOOS=windows GOARCH=amd64 go vet ./...
+	GOOS=darwin GOARCH=arm64 go vet ./...
 
 fmt:
 	gofmt -s -w cmd internal

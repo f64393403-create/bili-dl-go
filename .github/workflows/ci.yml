@@ -2,9 +2,11 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/**"]
   pull_request:
-    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
   lint:
@@ -14,10 +16,22 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
-      - name: Check formatting
+      - name: Check go.mod tidiness and zero external dependencies
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod
+          ! grep -q '^require' go.mod
+      - name: Check formatting (gofmt -s)
         run: test -z "$(gofmt -s -l cmd internal)"
-      - name: Run go vet
-        run: go vet ./...
+      - name: Run cross-platform go vet
+        run: |
+          go vet ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
+          GOOS=darwin  GOARCH=arm64 go vet ./...
+      - name: Verify cross-platform builds (CLI + Windows GUI)
+        run: |
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/bili-dl ./cmd/bili-dl
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o /tmp/bili-dl-gui.exe ./cmd/bili-dl-gui
 
   test:
     strategy:
@@ -31,7 +45,12 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: ${{ matrix.go-version }}
-      - run: go test -v ./...
+      - name: Run tests (with race detector on Unix)
+        if: runner.os != 'Windows'
+        run: go test -race -v ./...
+      - name: Run tests (Windows)
+        if: runner.os == 'Windows'
+        run: go test -v ./...
 
   coverage:
     runs-on: ubuntu-latest
@@ -41,8 +60,8 @@ jobs:
         with:
           go-version: "1.24"
       - run: go test -coverprofile=coverage.out ./...
-      - name: Enforce >= 70% total coverage
+      - name: Enforce >= 75% total coverage
         run: |
           total=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub("%","",$3); print $3}')
           echo "Total coverage: ${total}%"
-          awk -v t="$total" 'BEGIN { if (t + 0 < 70.0) exit 1 }'
+          awk -v t="$total" 'BEGIN { if (t + 0 < 75.0) exit 1 }'

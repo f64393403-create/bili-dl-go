@@ -456,7 +456,7 @@ func mainImpl(argv []string) int {
 		return 0
 	}
 	if args.ShowVersion {
-		fmt.Fprintf(Stdout, "bili-dl %s\n", config.Version)
+		fmt.Fprintf(Stdout, "bili-dl %s\n", config.EffectiveVersion())
 		return 0
 	}
 

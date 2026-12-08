@@ -33,4 +33,6 @@ cookies_bilibili.txt.bak_*
 *.mp4
 *.mkv
 *.webm
+*.part
+_temp_*
 !testdata/*.txt

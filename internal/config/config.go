@@ -2,12 +2,52 @@
 // It is a leaf package with zero internal dependencies and no mutable runtime state.
 package config
 
-import "time"
+import (
+	"runtime/debug"
+	"strings"
+	"time"
+)
+
+const defaultVersion = "0.3.0"
+
+// Version is the semantic version of bili-dl. It may be overridden at link time via:
+//
+//	-ldflags="-X github.com/f64393403-create/bili-dl-go/internal/config.Version=x.y.z"
+var Version = defaultVersion
+
+// ReadBuildInfoFn is the build-info reader used by EffectiveVersion (overridable in tests).
+var ReadBuildInfoFn = debug.ReadBuildInfo
+
+func isCleanModuleReleaseVersion(v string) bool {
+	if !strings.HasPrefix(v, "v") || strings.HasPrefix(v, "v0.0.0-") || strings.Contains(v, "+dirty") {
+		return false
+	}
+	// Exclude Go VCS pseudo-versions such as v0.3.1-0.20261208072614-de2bb7a755b9.
+	if idx := strings.Index(v, "-0.20"); idx != -1 {
+		return false
+	}
+	return len(v) > 1
+}
+
+// EffectiveVersion returns the active semantic version without a leading "v".
+// Explicit link-time overrides (-ldflags "-X ...") always take precedence;
+// otherwise clean module release versions from `go install ...@vX.Y.Z` are used,
+// falling back to Version for local/untagged VCS builds.
+func EffectiveVersion() string {
+	base := strings.TrimPrefix(strings.TrimSpace(Version), "v")
+	if Version != defaultVersion && base != "" {
+		return base
+	}
+	if bi, ok := ReadBuildInfoFn(); ok && bi != nil {
+		mv := strings.TrimSpace(bi.Main.Version)
+		if isCleanModuleReleaseVersion(mv) {
+			return strings.TrimPrefix(mv, "v")
+		}
+	}
+	return base
+}
 
 const (
-	// Version is the application semantic version.
-	Version = "0.3.0"
-
 	// AppName is used for per-user config directory naming and CLI prog name.
 	AppName = "bili-dl"
 

@@ -359,7 +359,7 @@ func (s *Server) snapshotLocked() StateSnapshot {
 	hist := make([]HistoryItem, len(s.history))
 	copy(hist, s.history)
 	return StateSnapshot{
-		Version:            config.Version,
+		Version:            config.EffectiveVersion(),
 		ConfigPath:         s.configPath,
 		Mode:               s.mode,
 		Jobs:               s.jobs,

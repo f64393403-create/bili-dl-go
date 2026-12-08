@@ -1,0 +1,13 @@
+# Normalize line endings across Linux, macOS, and Windows contributors
+* text=auto eol=lf
+
+# Windows scripts retain CRLF
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary files
+*.png binary
+*.ico binary
+*.gz binary
+*.exe binary

@@ -1,84 +1,97 @@
 # bili-dl (Go Edition)
 
-> Cross-platform Bilibili downloader — native Go WBI + multi-cloud CDN racing + 32-stream HTTP/2 Range engine with auto-managed `ffmpeg`.
+> Cross-platform Bilibili video & audio downloader — pure Go standard library WBI/PGC stream resolver, multi-cloud CDN racer, 32-stream HTTP/2 Range downloader, and embedded Desktop Web UI.
 
+[![PkgGoDev](https://pkg.go.dev/badge/github.com/f64393403-create/bili-dl-go.svg)](https://pkg.go.dev/github.com/f64393403-create/bili-dl-go)
+[![Go Report Card](https://goreportcard.com/badge/github.com/f64393403-create/bili-dl-go)](https://goreportcard.com/report/github.com/f64393403-create/bili-dl-go)
+[![CI](https://github.com/f64393403-create/bili-dl-go/actions/workflows/ci.yml/badge.svg)](https://github.com/f64393403-create/bili-dl-go/actions/workflows/ci.yml)
 [![Go 1.22+](https://img.shields.io/badge/go-1.22+-00ADD8.svg)](https://go.dev/)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen.svg)](go.mod)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-Download Bilibili videos and audio at the highest unlocked quality. Cross-platform,
-**zero external Go module dependencies**, single static binary, native Windows
-folder picker dialog, and foobar2000-friendly audio output.
+Download Bilibili videos (`BV`, `av`, `?p=N`, `b23.tv`, and Bangumi `ep`/`ss`) and
+foobar2000-ready lossless M4A audio at the highest unlocked quality. Built on
+**100% Go standard library** (`CGO_ENABLED=0`, zero external Go module
+dependencies) as a single portable binary for Linux, macOS, and Windows.
 
-## Features
+## Highlights
 
-- **Native Go Multi-Stream Engine** — resolves Bilibili WBI + PGC (`BV`, `av`,
-  `?p=N`, `b23.tv`, `ep`, `ss`) streams directly in Go (~0.25s startup), races
-  Bilibili CDN mirrors to bypass throttled PCDN/MCDN nodes, and downloads DASH
-  video + audio simultaneously over **32 multiplexed HTTP/2 Range streams (2 MiB
-  chunks)** with direct `WriteAt` I/O and built-in `http(s)://` + `socks5://`
-  proxy support.
+- **Pure Go Multi-Stream Engine** — resolves Bilibili WBI + PGC streams directly
+  in Go (~0.25s startup), races Bilibili CDN mirrors to bypass throttled
+  PCDN/MCDN nodes, and downloads DASH video + audio simultaneously over **32
+  multiplexed HTTP/2 Range streams (2 MiB chunks)** with direct `os.File.WriteAt`
+  disk I/O, per-chunk backup-mirror failover, and built-in `http(s)://` +
+  RFC 1928/1929 `socks5://` proxy transport.
 - **Desktop GUI & Native Windows Folder Picker** — includes a zero-dependency
-  embedded desktop Web UI (`bili-dl-gui.exe` on Windows with zero console popup,
+  embedded Desktop Web UI (`bili-dl-gui.exe` on Windows with zero console popup,
   or `bili-dl --gui` on any OS) featuring a native Windows 10/11 Explorer folder
-  picker dialog (`IFileOpenDialog` COM + `SHBrowseForFolderW` fallback) to choose
-  your video/audio output directory in one click, live 4-stage SSE progress,
-  drag-and-drop Cookie `.txt` import, batch URL queuing, and visual `config.toml`
-  settings.
-- **Cookie-safe** — drop any `.txt` cookie export (either Netscape format or raw
-  `key=value; ...` HTTP `Cookie` header string) in the config directory, and only
-  Bilibili entries are extracted. Other-site cookies are never stored or sent
-  anywhere.
-- **Cookie-verified** — probes Bilibili's `nav` API with a browser User-Agent to
-  confirm your session is logged in before downloading, degrading gracefully to
-  local validation on network/WAF errors.
-- **foobar2000-friendly audio** — every produced M4A (both `-a` direct audio and
-  `--all` extracted audio) goes through a zero-loss `ffmpeg -c:a copy -movflags +faststart`
-  remux (`moov`-first + ISOM container). No re-encode, no quality loss, instant
-  playback in picky players.
-- **Zero manual setup** — if `ffmpeg` is not already on your `PATH`, `bili-dl`
-  automatically downloads a standalone static `ffmpeg` binary on first run,
-  verifies its SHA-256 checksum, and caches it per-user. Refresh anytime with
-  `bili-dl --update-deps`.
+  picker dialog (`IFileOpenDialog` COM + `SHBrowseForFolderW` fallback), live
+  4-stage SSE progress, drag-and-drop Cookie `.txt` import, batch URL queuing,
+  and visual `config.toml` settings.
+- **Dual-Format Cookie Privacy & Verification** — drop any `.txt` cookie file
+  (either 7-column Netscape format or raw `key=value; ...` HTTP `Cookie` header
+  strings from browser DevTools) in the config directory. Only Bilibili entries
+  are extracted (`0600` permissions, automatic `.bak_` backups) and verified
+  against Bilibili's `nav` API before downloading.
+- **foobar2000-Ready Lossless Audio** — every produced M4A (both `-a` direct
+  audio and `--all` extracted audio) undergoes a zero-loss
+  `ffmpeg -c:a copy -movflags +faststart` remux (`moov`-first ISOM container) —
+  no re-encoding, zero quality loss, instant seek/playback.
+- **Auto-Managed Static `ffmpeg`** — if `ffmpeg` is not already on `PATH`,
+  `bili-dl` automatically downloads a standalone static `ffmpeg` binary on first
+  run, verifies its pinned SHA-256 digest, and caches it per-user. Refresh
+  anytime with `bili-dl --update-deps` (or degrades gracefully to progressive
+  MP4 if offline).
 - **4-Stage Visual Progress Bar** — visualizes `[1/4 解析视频]` → `[2/4 优选节点]` →
   `[3/4 高速下载]` → `[4/4 无损封装]` with a live terminal progress bar, clean 10%
   milestone snapshots in non-TTY/CI logs, and a 4-step pipeline stepper in the
-  desktop Web UI.
-- **Batch download** — configurable batch parallelism (`-j 1..4` / `jobs` in
-  `config.toml` or GUI) with staggered worker startup.
+  Desktop Web UI.
+- **Bounded Parallel Batch Downloads** — configurable batch concurrency
+  (`-j 1..4` / `jobs` in `config.toml` or GUI) with staggered worker startup.
 
-## Install
+## Installation
 
-Build or install `bili-dl` with Go 1.22+:
+### Option 1: `go install` (Go 1.22+)
 
 ```bash
+# CLI + embedded Web UI (--gui):
 go install github.com/f64393403-create/bili-dl-go/cmd/bili-dl@latest
-# or from source:
-go build -trimpath -ldflags="-s -w" -o bili-dl ./cmd/bili-dl
-./bili-dl -V
 
-# Cross-compile Windows x64 CLI (bili-dl.exe) + windowed GUI (bili-dl-gui.exe):
-make build-windows
+# Standalone desktop GUI launcher:
+go install github.com/f64393403-create/bili-dl-go/cmd/bili-dl-gui@latest
 ```
 
-**No external downloader runtime required:** stream extraction, WBI signing,
-multi-CDN racing, and multi-stream HTTP/2 downloading run 100% natively in Go.
-For lossless MP4 stream merging and M4A `+faststart` remuxing, if `ffmpeg` is
-missing from `PATH`, `bili-dl` automatically downloads and SHA-256-verifies a
-standalone static `ffmpeg` binary into your user data directory
-(`%LOCALAPPDATA%\bili-dl\bin` on Windows, `~/Library/Application Support/bili-dl/bin`
-on macOS, `~/.local/share/bili-dl/bin` on Linux), honoring `--proxy` /
-`config.toml` / `HTTPS_PROXY` (and optional `BILI_DL_FFMPEG_MIRROR`).
+### Option 2: Prebuilt Binaries (GitHub Releases)
 
-## Quick start
+Download the prebuilt binary for your OS/architecture (`linux/amd64`,
+`linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`, `windows/arm64`,
+plus consoleless `bili-dl-gui-windows-*.exe`) from
+[GitHub Releases](https://github.com/f64393403-create/bili-dl-go/releases) and
+verify against `SHA256SUMS.txt`:
 
-### Cookies (one-time)
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
+```
+
+### Option 3: Build from Source
+
+```bash
+git clone https://github.com/f64393403-create/bili-dl-go.git
+cd bili-dl-go
+make build           # native ./bili-dl
+make build-windows   # Windows x64: ./bili-dl.exe + consoleless ./bili-dl-gui.exe
+```
+
+## Quick Start
+
+### 1. Configure Cookies (One-Time)
 
 Bilibili requires a login cookie for 1080p+ streams. Both **Netscape format**
 (Cookie-Editor, Get cookies.txt, etc.) and raw **HTTP `Cookie` header strings**
 (`key=value; ...` copied from browser DevTools Network headers, e.g. `cookie.txt`)
 are supported:
 
-1. Log in to [bilibili.com](https://www.bilibili.com)
+1. Log in to [bilibili.com](https://www.bilibili.com).
 2. Export or copy cookies in either format:
 
    ```text
@@ -91,32 +104,32 @@ are supported:
    .bilibili.com	TRUE	/	FALSE	0	bili_jct	<csrf>
    ```
 
-3. Save the `.txt` file in the cookie directory (any filename works, or import/paste via the GUI):
+3. Save the `.txt` file in the cookie directory (any filename works, or drag-and-drop / paste via the GUI):
 
-| OS | Cookie directory |
+| OS | Default Cookie & Config Directory |
 |---|---|
 | Windows | `%APPDATA%\bili-dl` |
 | macOS | `~/Library/Application Support/bili-dl` |
 | Linux | `~/.config/bili-dl` (`$XDG_CONFIG_HOME/bili-dl`) |
 
 Run `bili-dl` once — it auto-detects any `.txt` file containing Bilibili
-entries, extracts only those into `cookies_bilibili.txt`, and reuses them
-thereafter. Override with `--cookie-dir`.
+entries, extracts only those into `cookies_bilibili.txt` (`0600`), and reuses
+them thereafter. Override anytime with `--cookie-dir`.
 
-### Download
+### 2. Download Videos & Audio
 
 ```bash
 bili-dl-gui.exe                                  # Windows desktop UI (double-click, native folder picker, no console window)
 bili-dl --gui                                    # launch desktop UI from CLI on any OS
 bili-dl                                          # interactive terminal REPL
-bili-dl https://www.bilibili.com/video/BV...     # one-shot (video + audio)
-bili-dl -a https://www.bilibili.com/video/BV...  # audio only
-bili-dl -v https://www.bilibili.com/video/BV...  # video only
-bili-dl --batch-file urls.txt                    # batch: download all URLs in file
+bili-dl https://www.bilibili.com/video/BV...     # one-shot (merged MP4 + extracted lossless M4A)
+bili-dl -a https://www.bilibili.com/video/BV...  # audio only (M4A +faststart)
+bili-dl -v https://www.bilibili.com/video/BV...  # video only (MP4)
+bili-dl --batch-file urls.txt                    # sequential batch download
 bili-dl -j 2 --batch-file urls.txt               # parallel batch (up to 4 workers)
 ```
 
-| OS | Default Videos | Default Audio |
+| OS | Default Video Output | Default Audio Output |
 |---|---|---|
 | Windows | `~/Videos/bilibili_videos` | `~/Music/bilibili_audio` |
 | macOS | `~/Movies/bilibili_videos` | `~/Music/bilibili_audio` |
@@ -127,81 +140,86 @@ Download Studio card (or **「浏览...」** inside Settings) to choose any outp
 folder via the native OS folder picker dialog, or override on the CLI with
 `--output-dir` / `--audio-dir`.
 
-### Config file
+## Configuration (`config.toml`)
 
-Save defaults in `config.toml` (in the cookie directory shown above) so you
-don't repeat CLI flags every time:
+Save persistent defaults in `config.toml` inside the config directory:
 
 ```toml
-mode = "a"                      # "all" | "v" | "a"
+mode = "all"                    # "all" | "v" | "a"
 jobs = 2                        # parallel batch workers (1-4, default: 1)
-proxy = "http://127.0.0.1:7890" # set proxy = "" to explicitly ignore env proxies
+proxy = "http://127.0.0.1:7890" # http(s):// or socks5://; set proxy = "" to force direct & ignore env proxies
 insecure = false
 video_dir = "~/Videos/bilibili_videos"
 audio_dir = "~/Music/bilibili_audio"
 cookie_dir = "~/.config/bili-dl"
 ```
 
-All fields are optional — set only what you need. CLI flags always override
-config file values (`CLI > config.toml > env vars > defaults`). Override the
-config path with `--config FILE`.
+All fields are optional. Precedence:
+`CLI flags > config.toml > environment variables (HTTPS_PROXY / HTTP_PROXY) > built-in defaults`.
 
-### Batch download
-
-Create a text file with one URL per line (`#` for comments):
-
-```text
-# my playlist
-https://www.bilibili.com/video/BV1xx...
-https://www.bilibili.com/video/BV2xx...
-```
-
-```bash
-bili-dl --batch-file urls.txt
-```
-
-### CLI reference
+### CLI Reference
 
 | Flag | Description |
 |---|---|
 | `--all` | video + audio, merged MP4 + extracted M4A (default) |
 | `-v`, `--video` | video only (MP4) |
-| `-a`, `--audio` | audio only (M4A, faststart ISOM) |
+| `-a`, `--audio` | audio only (M4A, `+faststart` ISOM) |
 | `-k`, `--insecure` | skip TLS certificate verification |
 | `-j`, `--jobs N` | parallel batch download workers, `1-4` (default: `1`) |
 | `--proxy URL` | HTTP/HTTPS/SOCKS5 proxy URL (env: `HTTPS_PROXY`/`HTTP_PROXY`) |
-| `--no-color` | disable colored output (also: `NO_COLOR` env var) |
-| `--gui` | launch desktop Web UI window |
+| `--no-color` | disable colored output (also respects `NO_COLOR` and `TERM=dumb`) |
+| `--gui` | launch embedded Desktop Web UI window |
 | `--update-deps` | download or update managed static `ffmpeg` binary |
-| `--config FILE` | override config file path |
-| `--batch-file FILE` | download URLs listed in a text file |
+| `--config FILE` | override `config.toml` file path |
+| `--batch-file FILE` | download URLs listed in a UTF-8 text file (`#` for comments) |
 | `--cookie-dir DIR` | override cookie directory |
 | `--output-dir DIR` | override video output directory |
 | `--audio-dir DIR` | override audio output directory |
-| `-V`, `--version` | show version |
-| `-h`, `--help` | show help |
+| `-V`, `--version` | print version and exit |
+| `-h`, `--help` | print help and exit |
 
-## Privacy
+## Architecture
 
-- Only Bilibili cookie entries are kept; all others are discarded in memory —
-  never written to disk or sent anywhere.
-- Network requests go only to `api.bilibili.com` / Bilibili CDN mirrors (stream
-  resolution and media download), and GitHub Releases if `ffmpeg` needs to be
-  bootstrapped on first run (or via `--update-deps`). No telemetry, no analytics.
-- `cookies_bilibili.txt` is backed up with a timestamp before any overwrite.
+```text
+cmd/
+├── bili-dl/        # CLI + interactive REPL + --gui entry point
+└── bili-dl-gui/    # Standalone desktop GUI entry point (-H=windowsgui on Windows)
+internal/
+├── config/         # Leaf package: constants, EffectiveVersion(), and Message value type
+├── paths/          # Cross-platform XDG / macOS / Windows path resolution
+├── settings/       # Zero-dependency TOML parser, loader, and atomic writer
+├── cookiesource/   # Netscape & HTTP Cookie header auto-discovery and Bilibili-only filtering
+├── cookiestore/    # Online /x/web-interface/nav probe & EnsureCookie orchestration
+├── toolchain/      # Auto-managed static ffmpeg discovery, download, and SHA-256 verification
+├── ffmpeg/         # Zero-loss MP4 stream muxing & +faststart M4A container standardization
+├── downloader/     # Native Go WBI/PGC resolver, 2-tier UPOS CDN racer & 32-stream HTTP/2 engine
+├── ui/             # stderr ANSI/Windows VT terminal presenter (imported solely by cli)
+├── webui/          # Loopback Desktop Web UI, SSE progress, and Win32 COM folder picker
+└── cli/            # CLI flag parser, config merger, batch worker pool, and REPL
+```
 
-## Limitations
+## Privacy & Security
 
-- **Single part per URL** — multi-P videos (`?p=1`, `?p=2`), collections, and
-  favourites download the addressed part rather than the whole playlist. List
-  multiple part URLs in a `--batch-file` when needed.
-- **Bounded batch concurrency** — `--jobs` is capped at `4` with staggered worker
-  starts to avoid triggering Bilibili rate-limit (`HTTP 412`) blocks.
-- **Re-downloading overwrites** — running the same URL twice re-downloads and
-  replaces the file.
+- Only Bilibili cookie entries are retained; all non-Bilibili cookies are
+  discarded in memory and never written to disk or transmitted.
+- Network requests are sent exclusively to Bilibili API/CDN endpoints (and
+  GitHub Releases when bootstrapping static `ffmpeg`, overridable via
+  `BILI_DL_FFMPEG_MIRROR`). Zero telemetry or analytics.
+- The local Desktop Web UI binds strictly to `127.0.0.1:0` and enforces
+  loopback `Host` validation, per-launch `HttpOnly; SameSite=Strict` session
+  tokens, and `X-Bili-CSRF: 1` headers on all state-mutating endpoints.
+- See [SECURITY.md](SECURITY.md) for vulnerability reporting instructions.
+
+## Contributing
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) for
+architecture invariants and cross-platform verification commands before opening
+a pull request.
 
 ## License
 
-[MIT](LICENSE). Optional container muxing uses [`ffmpeg`](https://ffmpeg.org)
-(LGPL/GPL), which is either reused from `PATH` or downloaded separately onto
-your machine on first run.
+Released under the [MIT License](LICENSE).
+
+Optional lossless container muxing invokes a separate standalone
+[`ffmpeg`](https://ffmpeg.org) executable (LGPL/GPL), which is either reused
+from your system `PATH` or downloaded separately onto your machine on first run.

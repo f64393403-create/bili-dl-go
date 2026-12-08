@@ -216,7 +216,7 @@ func doGet(client *http.Client, targetURL string) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", config.AppName+"/"+config.Version)
+	req.Header.Set("User-Agent", config.AppName+"/"+config.EffectiveVersion())
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

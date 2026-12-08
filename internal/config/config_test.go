@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"runtime/debug"
 	"strings"
 	"testing"
 	"unicode"
@@ -8,7 +9,7 @@ import (
 	"github.com/f64393403-create/bili-dl-go/internal/config"
 )
 
-func TestVersionSemver(t *testing.T) {
+func TestVersionSemverAndEffectiveVersion(t *testing.T) {
 	parts := strings.Split(config.Version, ".")
 	if len(parts) != 3 {
 		t.Fatalf("expected 3 semver parts, got %q", config.Version)
@@ -22,6 +23,52 @@ func TestVersionSemver(t *testing.T) {
 				t.Fatalf("non-digit in semver %q", config.Version)
 			}
 		}
+	}
+
+	origRead := config.ReadBuildInfoFn
+	origVer := config.Version
+	t.Cleanup(func() {
+		config.ReadBuildInfoFn = origRead
+		config.Version = origVer
+	})
+
+	// 1. Devel and Go 1.24 VCS pseudo-versions fall back to config.Version
+	for _, develVer := range []string{
+		"(devel)",
+		"v0.0.0-20261208072614-de2bb7a755b9+dirty",
+		"v0.3.1-0.20261208072614-de2bb7a755b9",
+		"v0.3.0+dirty",
+	} {
+		mv := develVer
+		config.ReadBuildInfoFn = func() (*debug.BuildInfo, bool) {
+			return &debug.BuildInfo{Main: debug.Module{Version: mv}}, true
+		}
+		if got := config.EffectiveVersion(); got != origVer {
+			t.Fatalf("EffectiveVersion() for %q = %q, want %q", mv, got, origVer)
+		}
+	}
+
+	// 2. Clean module-installed release build (go install ...@v0.3.2) uses Main.Version
+	config.ReadBuildInfoFn = func() (*debug.BuildInfo, bool) {
+		return &debug.BuildInfo{Main: debug.Module{Version: "v0.3.2"}}, true
+	}
+	if got := config.EffectiveVersion(); got != "0.3.2" {
+		t.Fatalf("EffectiveVersion() module = %q, want 0.3.2", got)
+	}
+
+	// 3. Explicit -ldflags "-X .../config.Version=..." override always wins
+	config.Version = "v0.4.0"
+	if got := config.EffectiveVersion(); got != "0.4.0" {
+		t.Fatalf("EffectiveVersion() ldflags override = %q, want 0.4.0", got)
+	}
+
+	// 4. Unavailable build info falls back cleanly
+	config.Version = origVer
+	config.ReadBuildInfoFn = func() (*debug.BuildInfo, bool) {
+		return nil, false
+	}
+	if got := config.EffectiveVersion(); got != origVer {
+		t.Fatalf("EffectiveVersion() no-info = %q, want %q", got, origVer)
 	}
 }
 
