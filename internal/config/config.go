@@ -6,7 +6,7 @@ import "time"
 
 const (
 	// Version is the application semantic version.
-	Version = "0.2.9"
+	Version = "0.3.0"
 
 	// AppName is used for per-user config directory naming and CLI prog name.
 	AppName = "bili-dl"
@@ -15,9 +15,8 @@ const (
 	NavAPI  = "https://api.bilibili.com/x/web-interface/nav"
 	Referer = "https://www.bilibili.com"
 
-	// UserAgent is sent for the nav validity probe. Bilibili returns HTTP 412 to
-	// default non-browser HTTP client User-Agents — must masquerade as a browser.
-	// Used only by the cookie validity check; yt-dlp sends its own UA when downloading.
+	// UserAgent is sent for Bilibili API and CDN requests. Bilibili returns
+	// HTTP 412 to non-browser User-Agents.
 	UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
 
 	// BiliCookieFilename is the extracted cookie output (only Bilibili-domain entries).
@@ -26,19 +25,9 @@ const (
 	// ConfigFilename is the user TOML configuration file name inside ConfigDir.
 	ConfigFilename = "config.toml"
 
-	// yt-dlp format selectors:
-	//   all / v : "b/bv+ba/b"     — best progressive OR best DASH video+audio
-	//   a       : "ba[ext=m4a]/ba" — prefer m4a audio stream
-	FmtAV    = "b/bv+ba/b"
-	FmtAudio = "ba[ext=m4a]/ba"
-
-	// Transfer & batch concurrency tuning parameters.
-	ConcurrentFragments  = 4
-	HTTPBufferSize       = "64K"
-	HTTPChunkSize        = "10M"
-	Aria2cDownloaderArgs = "aria2c:-x 8 -s 8 -k 1M --file-allocation=none --summary-interval=1"
-	DefaultJobs          = 1
-	MaxJobs              = 4
+	// Batch concurrency bounds.
+	DefaultJobs = 1
+	MaxJobs     = 4
 
 	// NavTimeout is the HTTP timeout for the nav validity probe.
 	NavTimeout = 5 * time.Second
@@ -51,8 +40,7 @@ const (
 	// a remuxed audio file to be considered valid (guards against truncated output).
 	RepairMinSizeRatio = 0.5
 
-	// Managed external binary bootstrap endpoints & timeouts.
-	YtDlpReleaseBaseURL  = "https://github.com/yt-dlp/yt-dlp/releases/latest/download"
+	// Managed static ffmpeg bootstrap endpoint & timeout.
 	FFmpegReleaseTag     = "b6.1.1"
 	FFmpegReleaseBaseURL = "https://github.com/eugeneware/ffmpeg-static/releases/download/" + FFmpegReleaseTag
 	BootstrapTimeout     = 10 * time.Minute

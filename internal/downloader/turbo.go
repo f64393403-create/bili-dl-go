@@ -594,15 +594,12 @@ func fetchChunkWithFailover(
 	return lastErr
 }
 
-// defaultTurboDownload executes the 4-stage native Go high-speed Bilibili pipeline:
-//  1. Parallel WBI + playurl API stream resolution (~250ms, no Python startup)
-//  2. Concurrent multi-CDN mirror sprint (~350ms, picks fastest CDN + backups)
+// runNativeDownload executes the 4-stage native Go high-speed Bilibili pipeline:
+//  1. Parallel WBI / PGC playurl API stream resolution (~250ms, zero external tools)
+//  2. Two-tier bounded-concurrency multi-cloud UPOS CDN mirror sprint
 //  3. 32-stream HTTP/2 Range download with direct WriteAt & automatic mirror failover
 //  4. Zero-loss ffmpeg -c copy +faststart MP4/M4A container muxing
-//
-// Returns handled=false if rawURL is not a standard BV/av video or native API
-// resolution cannot proceed, allowing seamless fallback to yt-dlp.
-func defaultTurboDownload(rawURL string, cfg DownloadConfig) (DownloadResult, bool) {
+func runNativeDownload(rawURL string, cfg DownloadConfig) DownloadResult {
 	ctx := cfg.Context
 	if ctx == nil {
 		ctx = context.Background()
@@ -614,14 +611,22 @@ func defaultTurboDownload(rawURL string, cfg DownloadConfig) (DownloadResult, bo
 
 	tr, err := BuildHTTPTransport(cfg.Proxy, cfg.Insecure)
 	if err != nil {
-		return DownloadResult{}, false
+		return DownloadResult{
+			Success:  false,
+			Messages: []config.Message{{Level: "error", Text: fmt.Sprintf("[失败] 网络传输初始化失败: %v", err)}},
+		}
 	}
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr}
 
 	ref, ok := ParseBiliVideoRef(ctx, rawURL, client)
 	if !ok {
-		return DownloadResult{}, false
+		return DownloadResult{
+			Success: false,
+			Messages: []config.Message{
+				{Level: "error", Text: fmt.Sprintf("[失败] 无法识别的 B 站视频链接: %s（支持 BV / av / ep / ss / b23.tv）", strings.TrimSpace(rawURL))},
+			},
+		}
 	}
 
 	emitEv := func(ev ProgressEvent) {
@@ -650,9 +655,12 @@ func defaultTurboDownload(rawURL string, cfg DownloadConfig) (DownloadResult, bo
 			return DownloadResult{
 				Success:  false,
 				Messages: []config.Message{{Level: "warn", Text: "[已取消] 下载任务已中止"}},
-			}, true
+			}
 		}
-		return DownloadResult{}, false
+		return DownloadResult{
+			Success:  false,
+			Messages: []config.Message{{Level: "error", Text: fmt.Sprintf("[失败] 无法获取视频信息: %v", err)}},
+		}
 	}
 
 	qualInfo := media.Title
@@ -695,9 +703,12 @@ func defaultTurboDownload(rawURL string, cfg DownloadConfig) (DownloadResult, bo
 				return DownloadResult{
 					Success:  false,
 					Messages: []config.Message{{Level: "warn", Text: "[已取消] 下载任务已中止"}},
-				}, true
+				}
 			}
-			return DownloadResult{}, false
+			return DownloadResult{
+				Success:  false,
+				Messages: []config.Message{{Level: "error", Text: fmt.Sprintf("[失败] CDN 节点探测失败: %v", raceErr)}},
+			}
 		}
 		audioURLs, winnerHost, audioSize = uList, host, sz
 	} else {
@@ -707,9 +718,12 @@ func defaultTurboDownload(rawURL string, cfg DownloadConfig) (DownloadResult, bo
 				return DownloadResult{
 					Success:  false,
 					Messages: []config.Message{{Level: "warn", Text: "[已取消] 下载任务已中止"}},
-				}, true
+				}
 			}
-			return DownloadResult{}, false
+			return DownloadResult{
+				Success:  false,
+				Messages: []config.Message{{Level: "error", Text: fmt.Sprintf("[失败] CDN 节点探测失败: %v", raceErr)}},
+			}
 		}
 		videoURLs, winnerHost, videoSize = uList, host, sz
 
@@ -722,7 +736,10 @@ func defaultTurboDownload(rawURL string, cfg DownloadConfig) (DownloadResult, bo
 				}
 			}
 			if audioSize <= 0 {
-				return DownloadResult{}, false
+				return DownloadResult{
+					Success:  false,
+					Messages: []config.Message{{Level: "error", Text: fmt.Sprintf("[失败] 音频流探测失败: %v", aErr)}},
+				}
 			}
 		}
 	}
@@ -781,10 +798,12 @@ func defaultTurboDownload(rawURL string, cfg DownloadConfig) (DownloadResult, bo
 			return DownloadResult{
 				Success:  false,
 				Messages: []config.Message{{Level: "warn", Text: "[已取消] 下载任务已中止"}},
-			}, true
+			}
 		}
-		// Fall back to yt-dlp if CDN unexpectedly rejected parallel ranges mid-flight.
-		return DownloadResult{}, false
+		return DownloadResult{
+			Success:  false,
+			Messages: []config.Message{{Level: "error", Text: fmt.Sprintf("[失败] 下载未完成: %v", err)}},
+		}
 	}
 	dlElapsed := time.Since(dlStart).Seconds()
 	totalBytes := videoSize + audioSize
@@ -800,7 +819,7 @@ func defaultTurboDownload(rawURL string, cfg DownloadConfig) (DownloadResult, bo
 		StageTotal: 4,
 		StageLabel: "无损封装",
 		Percent:    0,
-		Detail:     "正在使用 ffmpeg 进行零损失容器封装与 +faststart 优化...",
+		Detail:     "正在进行零损失容器封装与 +faststart 优化...",
 	})
 	defer cleanupParts()
 
@@ -809,16 +828,22 @@ func defaultTurboDownload(rawURL string, cfg DownloadConfig) (DownloadResult, bo
 		if cfg.FFmpegBin != "" {
 			remux := RemuxAudioStreamFn(audioPart, finalAudioPath, cfg.FFmpegBin)
 			if !remux.Success {
-				return DownloadResult{Success: false, Messages: remux.Messages}, true
+				return DownloadResult{Success: false, Messages: remux.Messages}
 			}
 			msgs = append(msgs, config.Message{Level: "ok", Text: fmt.Sprintf("[完成!] 音频: %s %s", finalAudioPath, avgSpeedStr)})
 			msgs = append(msgs, remux.Messages...)
 		} else {
+			if err := os.MkdirAll(filepath.Dir(finalAudioPath), 0o755); err != nil {
+				return DownloadResult{
+					Success:  false,
+					Messages: []config.Message{{Level: "error", Text: fmt.Sprintf("[失败] 无法创建音频目录: %v", err)}},
+				}
+			}
 			if err := os.Rename(audioPart, finalAudioPath); err != nil {
 				return DownloadResult{
 					Success:  false,
 					Messages: []config.Message{{Level: "error", Text: fmt.Sprintf("[失败] 无法保存音频文件: %v", err)}},
-				}, true
+				}
 			}
 			msgs = append(msgs,
 				config.Message{Level: "ok", Text: fmt.Sprintf("[完成!] 音频: %s %s", finalAudioPath, avgSpeedStr)},
@@ -834,17 +859,23 @@ func defaultTurboDownload(rawURL string, cfg DownloadConfig) (DownloadResult, bo
 			Detail:     filepath.Base(finalAudioPath),
 			Done:       true,
 		})
-		return DownloadResult{Success: true, Messages: msgs, OutputPath: finalAudioPath}, true
+		return DownloadResult{Success: true, Messages: msgs, OutputPath: finalAudioPath}
 	}
 
 	// Mode "v" or "all"
 	var msgs []config.Message
 	if media.Progressive {
+		if err := os.MkdirAll(filepath.Dir(finalVideoPath), 0o755); err != nil {
+			return DownloadResult{
+				Success:  false,
+				Messages: []config.Message{{Level: "error", Text: fmt.Sprintf("[失败] 无法创建视频目录: %v", err)}},
+			}
+		}
 		if err := os.Rename(videoPart, finalVideoPath); err != nil {
 			return DownloadResult{
 				Success:  false,
 				Messages: []config.Message{{Level: "error", Text: fmt.Sprintf("[失败] 无法保存视频文件: %v", err)}},
-			}, true
+			}
 		}
 		msgs = append(msgs, config.Message{Level: "ok", Text: fmt.Sprintf("[完成!] 视频: %s %s", finalVideoPath, avgSpeedStr)})
 		if cfg.Mode == "all" {
@@ -877,7 +908,7 @@ func defaultTurboDownload(rawURL string, cfg DownloadConfig) (DownloadResult, bo
 		wgMux.Wait()
 
 		if !muxRes.Success {
-			return DownloadResult{Success: false, Messages: muxRes.Messages}, true
+			return DownloadResult{Success: false, Messages: muxRes.Messages}
 		}
 		msgs = append(msgs, config.Message{Level: "ok", Text: fmt.Sprintf("[完成!] 视频: %s %s", finalVideoPath, avgSpeedStr)})
 		msgs = append(msgs, audioMsgs...)
@@ -892,5 +923,5 @@ func defaultTurboDownload(rawURL string, cfg DownloadConfig) (DownloadResult, bo
 		Detail:     filepath.Base(finalVideoPath),
 		Done:       true,
 	})
-	return DownloadResult{Success: true, Messages: msgs, OutputPath: finalVideoPath}, true
+	return DownloadResult{Success: true, Messages: msgs, OutputPath: finalVideoPath}
 }

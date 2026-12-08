@@ -5,58 +5,64 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-08
 
 ### Added
 
-- Embedded zero-dependency Desktop Web UI (`internal/webui`, `cmd/bili-dl-gui`,
-  and `bili-dl --gui`) with loopback token/Host/CSRF protection, chromeless
-  Edge/Chrome `--app` window launcher, real-time SSE `yt-dlp` progress bar and
-  logs, drag-and-drop/paste Netscape Cookie import, visual `config.toml`
-  editor, task cancellation, and automatic process exit on window close.
-- Windows x64 packaging target (`make build-windows`) producing both windowed
-  `bili-dl-gui.exe` (`-ldflags="-s -w -H=windowsgui"` + `CREATE_NO_WINDOW`
-  child-process console suppression) and full CLI `bili-dl.exe`.
-- Automatic first-run bootstrap and managed per-user cache (`internal/toolchain`)
-  for standalone `yt-dlp` and static `ffmpeg` binaries when absent from `PATH`,
-  with SHA-256 verification (`SHA2-256SUMS` for `yt-dlp`, pinned SHA-256 +
-  streaming gzip decompression for `ffmpeg`), proxy/`--insecure` support, and
-  optional `BILI_DL_YTDLP_MIRROR` / `BILI_DL_FFMPEG_MIRROR` mirror overrides.
-- `--update-deps` CLI flag to install or update managed `yt-dlp` and `ffmpeg`
-  binaries in `paths.BinDir()`, skipping re-downloads when hashes/version stamps
-  already match.
-- Explicit `--ffmpeg-location` forwarding in `downloader.CommonArgs` so `yt-dlp`
-  DASH `bv+ba` stream merging uses the managed `ffmpeg` binary even when `ffmpeg`
-  is not installed on `PATH`.
+- **Pure Native Go Download Engine (`internal/downloader`)**:
+  - Direct Bilibili WBI MD5 signing, `BV`/`av`/`?p=N`/`b23.tv` and Bangumi PGC
+    (`ep`/`ss`) stream resolution in Go standard library (~0.25s startup, zero
+    external downloader dependencies).
+  - Two-tier bounded-concurrency multi-cloud UPOS CDN mirror racer with cached
+    DNS resolution to bypass throttled PCDN/MCDN nodes.
+  - 32-stream HTTP/2 Range downloader (2 MiB chunks) with direct `os.File.WriteAt`
+    disk I/O, per-chunk automatic backup mirror failover, and pure-stdlib
+    `http(s)://` + RFC 1928/1929 `socks5://` proxy transport.
+  - 4-stage visual progress telemetry (`resolve` → `cdn` → `download` → `mux`)
+    with live single-line TTY terminal bars, 10% non-TTY milestone bars, and a
+    4-step pipeline stepper in the Desktop Web UI.
+- **Native Windows Folder Picker Dialog (`internal/webui`)**:
+  - Pure-Go (`CGO_ENABLED=0`) Win32 COM `IFileOpenDialog` (`FOS_PICKFOLDERS`)
+    dialog with `SHBrowseForFolderW` fallback (`picker_windows.go`) and
+    macOS/Linux native dialog support (`picker_other.go`).
+  - One-click **「选择保存目录...」** output directory selector on the main
+    Download Studio card (persisting immediately to `config.toml`) plus
+    **「浏览...」** buttons for `video_dir`, `audio_dir`, and `cookie_dir` inside
+    the Settings modal (`POST /api/pick-dir`).
+- **Dual-Format Cookie Ingestion (`internal/cookiesource`, `internal/cookiestore`)**:
+  - Supports both 7-column Netscape cookie exports and raw semicolon-delimited
+    HTTP `Cookie` header strings (`key=value; ...`, e.g. `cookie.txt`),
+    converting automatically to Netscape format with Bilibili-scoped privacy
+    filtering and 5-minute `(mtime, size)` validation caching.
+- **Desktop Web UI & Windows Packaging (`internal/webui`, `cmd/bili-dl-gui`)**:
+  - Embedded zero-dependency Desktop Web UI bound to `127.0.0.1:0` with session
+    token, `Host` header, and `X-Bili-CSRF` protection, chromeless Edge/Chrome
+    `--app` launcher, SSE live progress, drag-and-drop Cookie import, bounded
+    parallel batch queue (`-j 1..4`), and consoleless Windows `bili-dl-gui.exe`
+    (`-H=windowsgui` + `CREATE_NO_WINDOW`).
+- **Auto-Managed Static `ffmpeg` (`internal/toolchain`)**:
+  - Automatic first-run download, streaming gzip decompression, and pinned
+    SHA-256 verification of standalone static `ffmpeg` into `paths.BinDir()`,
+    refreshable via `--update-deps` (with optional `BILI_DL_FFMPEG_MIRROR`).
 
 ## [0.2.9] - 2026-12-02 (Go Edition)
 
 ### Added
 
-- Complete 1:1 Go port of `bili-dl` v0.2.9 with **zero external Go module
-  dependencies** (pure Go standard library).
+- Initial Go port of `bili-dl` with **zero external Go module dependencies**
+  (pure Go standard library).
 - Layered `internal/` package architecture preserving strict separation between
   pure domain logic (`config`, `paths`, `settings`, `cookiesource`,
-  `cookiestore`, `ffmpeg`, `downloader`) and the sole presentation controller
+  `cookiestore`, `ffmpeg`, `downloader`) and presentation controllers
   (`cli` -> `ui`).
-- Built-in TOML configuration parser (`internal/settings`) supporting strings,
-  escapes, literal strings, multiline strings, booleans, numbers, arrays, and
-  tables, preserving `proxy = ""` to block environment proxy fallback and
-  expanding `~/` user paths.
+- Built-in TOML configuration parser (`internal/settings`) preserving
+  `proxy = ""` to block environment proxy fallback and expanding `~/` user paths.
 - Domain-column-scoped Netscape cookie filter (`cookiesource.IsBiliLine`) with
-  `#HttpOnly_` normalization, dot-domain column-2 fix (`TRUE`), and timestamped
-  `.bak_YYYYMMDD_HHMMSS` backups.
-- Online Bilibili `/x/web-interface/nav` probe (`cookiestore`) with Chrome
-  `User-Agent` and precise error classification (`http:{code}`, `badjson`,
-  `network`) degrading gracefully to local `SESSDATA` column-6 validation.
-- Two-phase `yt-dlp` download orchestration (`downloader`) with Windows
-  `CP_ACP` -> UTF-8 filename decoding for CJK titles and artifact-first success
-  verification (`out_path` existence as ground truth, non-zero exit codes as
-  advisory warnings).
+  `#HttpOnly_` normalization and timestamped `.bak_YYYYMMDD_HHMMSS` backups.
+- Online Bilibili `/x/web-interface/nav` login probe (`cookiestore`) degrading
+  gracefully to local `SESSDATA` validation on network/WAF errors.
 - Zero-loss `ffmpeg` audio remuxing (`-c:a copy -movflags +faststart`) across
-  both `-a` and `--all` modes with UUID-suffixed temporary files and a 50%
-  minimum size ratio guard.
-- Full clig.dev compliance: all terminal messages and REPL prompts go to
-  `stderr`, `NO_COLOR`/`TERM=dumb`/`--no-color` support, Windows
-  `ENABLE_VIRTUAL_TERMINAL_PROCESSING`, non-TTY `stdin` guard, batch downloads,
-  and GNU/argparse-compatible CLI flag parsing.
+  both `-a` and `--all` modes with temporary files and size-ratio guards.
+- Full clig.dev compliance: `stderr` diagnostics, `NO_COLOR`/`TERM=dumb`/`--no-color`,
+  Windows `ENABLE_VIRTUAL_TERMINAL_PROCESSING`, non-TTY `stdin` guard, batch
+  downloads, and GNU/argparse-compatible CLI flag parsing.

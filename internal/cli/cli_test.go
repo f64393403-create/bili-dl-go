@@ -25,11 +25,8 @@ func setupCLI(t *testing.T) (*bytes.Buffer, *bytes.Buffer) {
 	t.Helper()
 	origStdout := cli.Stdout
 	origStderr := ui.Stderr
-	origFindYt := cli.FindYtDlpFn
 	origFindFF := cli.FindFFmpegFn
-	origFindA2 := cli.FindAria2cFn
 	origStagger := cli.BatchStagger
-	origBootYt := cli.BootstrapYtDlpFn
 	origBootFF := cli.BootstrapFFmpegFn
 	origUpdateDeps := cli.UpdateDepsFn
 	origRunWebUI := cli.RunWebUIFn
@@ -53,10 +50,7 @@ func setupCLI(t *testing.T) (*bytes.Buffer, *bytes.Buffer) {
 	t.Setenv("APPDATA", filepath.Join(tmpHome, "AppData"))
 	t.Setenv("LOCALAPPDATA", filepath.Join(tmpHome, "LocalAppData"))
 
-	// Default offline stubs so unit tests never make live GitHub requests.
-	cli.BootstrapYtDlpFn = func(toolchain.Options, bool) toolchain.ToolResult {
-		return toolchain.ToolResult{}
-	}
+	// Default offline stub so unit tests never make live GitHub requests.
 	cli.BootstrapFFmpegFn = func(toolchain.Options, bool) toolchain.ToolResult {
 		return toolchain.ToolResult{}
 	}
@@ -70,11 +64,8 @@ func setupCLI(t *testing.T) (*bytes.Buffer, *bytes.Buffer) {
 	t.Cleanup(func() {
 		cli.Stdout = origStdout
 		ui.Stderr = origStderr
-		cli.FindYtDlpFn = origFindYt
 		cli.FindFFmpegFn = origFindFF
-		cli.FindAria2cFn = origFindA2
 		cli.BatchStagger = origStagger
-		cli.BootstrapYtDlpFn = origBootYt
 		cli.BootstrapFFmpegFn = origBootFF
 		cli.UpdateDepsFn = origUpdateDeps
 		cli.RunWebUIFn = origRunWebUI
@@ -261,15 +252,8 @@ func TestMergeSettingsPrecedenceAndProxyBlocking(t *testing.T) {
 func TestMainDependencyAndDirectoryChecks(t *testing.T) {
 	outBuf, errBuf := setupCLI(t)
 
-	// 1. Missing yt-dlp -> exit 1
-	cli.FindYtDlpFn = func() string { return "" }
-	if rc := cli.Main(nil); rc != 1 {
-		t.Fatalf("expected 1 when yt-dlp missing, got %d", rc)
-	}
-
-	// 2. Missing ffmpeg -> warns to stderr (stdout stays empty)
+	// 1. Missing ffmpeg -> warns to stderr and still proceeds to cookie check (never exits early on missing ffmpeg)
 	errBuf.Reset()
-	cli.FindYtDlpFn = func() string { return "yt-dlp" }
 	cli.FindFFmpegFn = func() string { return "" }
 	cli.PrepareCookieFn = func(cli.Options) bool { return false }
 	if rc := cli.Main(nil); rc != 1 {
@@ -279,7 +263,7 @@ func TestMainDependencyAndDirectoryChecks(t *testing.T) {
 		t.Fatalf("expected ffmpeg warning on stderr only, out=%q err=%q", outBuf.String(), errBuf.String())
 	}
 
-	// 3. EnsureDir failure -> exit 1
+	// 2. EnsureDir failure -> exit 1
 	cli.FindFFmpegFn = func() string { return "ffmpeg" }
 	cli.EnsureDirFn = func(string) (string, error) { return "", errors.New("permission denied") }
 	if rc := cli.Main(nil); rc != 1 {
@@ -291,14 +275,13 @@ func TestMainConfigLoadingNonInteractiveAndBatch(t *testing.T) {
 	_, errBuf := setupCLI(t)
 	tmp := t.TempDir()
 
-	cli.FindYtDlpFn = func() string { return "yt-dlp" }
 	cli.FindFFmpegFn = func() string { return "ffmpeg" }
 	cli.PrepareCookieFn = func(cli.Options) bool { return true }
 
 	// 1. Config file + malformed TOML warning
 	badCfg := filepath.Join(tmp, "bad.toml")
 	_ = os.WriteFile(badCfg, []byte("mode = \n"), 0o644)
-	cli.RunOnceFn = func(cli.Options, string, string, string) bool { return true }
+	cli.RunOnceFn = func(cli.Options, string, string) bool { return true }
 	if rc := cli.Main([]string{"--config", badCfg, "https://bilibili.com/video/BV1"}); rc != 0 {
 		t.Fatalf("expected 0 with malformed config fallback, got %d", rc)
 	}
@@ -310,7 +293,7 @@ func TestMainConfigLoadingNonInteractiveAndBatch(t *testing.T) {
 	goodCfg := filepath.Join(tmp, "good.toml")
 	_ = os.WriteFile(goodCfg, []byte("mode = \"a\"\nproxy = \"http://cfg:7890\"\n"), 0o644)
 	var captured cli.Options
-	cli.RunOnceFn = func(o cli.Options, _ string, _, _ string) bool {
+	cli.RunOnceFn = func(o cli.Options, _ string, _ string) bool {
 		captured = o
 		return false
 	}
@@ -335,7 +318,7 @@ func TestMainConfigLoadingNonInteractiveAndBatch(t *testing.T) {
 	batchFile := filepath.Join(tmp, "urls.txt")
 	_ = os.WriteFile(batchFile, []byte("# hdr\nhttps://bili/1\n  https://bili/2  \n"), 0o644)
 	errBuf.Reset()
-	cli.RunOnceFn = func(cli.Options, string, string, string) bool { return true }
+	cli.RunOnceFn = func(cli.Options, string, string) bool { return true }
 	if rc := cli.Main([]string{"--batch-file", batchFile}); rc != 0 {
 		t.Fatalf("expected 0 when all batch URLs succeed, got %d", rc)
 	}
@@ -345,7 +328,7 @@ func TestMainConfigLoadingNonInteractiveAndBatch(t *testing.T) {
 
 	errBuf.Reset()
 	calls := 0
-	cli.RunOnceFn = func(cli.Options, string, string, string) bool {
+	cli.RunOnceFn = func(cli.Options, string, string) bool {
 		calls++
 		return calls == 1
 	}
@@ -360,7 +343,7 @@ func TestMainConfigLoadingNonInteractiveAndBatch(t *testing.T) {
 	errBuf.Reset()
 	cli.BatchStagger = 0
 	var parCalls atomic.Int32
-	cli.RunOnceFn = func(o cli.Options, _ string, _, _ string) bool {
+	cli.RunOnceFn = func(o cli.Options, _ string, _ string) bool {
 		if o.Jobs != 2 {
 			t.Errorf("expected worker Jobs=2, got %d", o.Jobs)
 		}
@@ -376,7 +359,6 @@ func TestMainConfigLoadingNonInteractiveAndBatch(t *testing.T) {
 
 func TestTTYGuardNoColorREPLAndPanicGuard(t *testing.T) {
 	_, errBuf := setupCLI(t)
-	cli.FindYtDlpFn = func() string { return "yt-dlp" }
 	cli.FindFFmpegFn = func() string { return "ffmpeg" }
 	cli.PrepareCookieFn = func(cli.Options) bool { return true }
 
@@ -391,7 +373,7 @@ func TestTTYGuardNoColorREPLAndPanicGuard(t *testing.T) {
 	noColorCalled := false
 	cli.DisableColorFn = func() { noColorCalled = true }
 	var downloaded []string
-	cli.RunOnceFn = func(o cli.Options, url, _, _ string) bool {
+	cli.RunOnceFn = func(o cli.Options, url, _ string) bool {
 		downloaded = append(downloaded, o.Mode+":"+url)
 		return true
 	}
@@ -459,7 +441,7 @@ func TestTTYGuardNoColorREPLAndPanicGuard(t *testing.T) {
 		dlURL = url
 		return downloader.DownloadResult{Success: true, Messages: []config.Message{{Level: "ok", Text: "done"}}}
 	}
-	if !cli.RunOnce(cli.Options{Mode: "all"}, "https://x", "yt-dlp", "ffmpeg") || dlURL != "https://x" {
+	if !cli.RunOnce(cli.Options{Mode: "all"}, "https://x", "ffmpeg") || dlURL != "https://x" {
 		t.Fatalf("RunOnce failed, dlURL=%q", dlURL)
 	}
 
@@ -503,16 +485,9 @@ func TestAutoBootstrapAndUpdateDepsInMain(t *testing.T) {
 		t.Fatalf("expected 1 for --update-deps failure, got %d", rc)
 	}
 
-	// 2. Auto-bootstrap succeeds when neither yt-dlp nor ffmpeg is on PATH
+	// 2. Auto-bootstrap succeeds when ffmpeg is not on PATH
 	errBuf.Reset()
-	cli.FindYtDlpFn = func() string { return "" }
 	cli.FindFFmpegFn = func() string { return "" }
-	cli.BootstrapYtDlpFn = func(toolchain.Options, bool) toolchain.ToolResult {
-		return toolchain.ToolResult{
-			Path:     "/managed/bin/yt-dlp",
-			Messages: []config.Message{{Level: "ok", Text: "[OK] yt-dlp 已自动准备就绪"}},
-		}
-	}
 	cli.BootstrapFFmpegFn = func(toolchain.Options, bool) toolchain.ToolResult {
 		return toolchain.ToolResult{
 			Path:     "/managed/bin/ffmpeg",
@@ -520,17 +495,16 @@ func TestAutoBootstrapAndUpdateDepsInMain(t *testing.T) {
 		}
 	}
 	cli.PrepareCookieFn = func(cli.Options) bool { return true }
-	var passedYt, passedFF string
-	cli.RunOnceFn = func(_ cli.Options, _, ytdlp, ff string) bool {
-		passedYt = ytdlp
+	var passedFF string
+	cli.RunOnceFn = func(_ cli.Options, _, ff string) bool {
 		passedFF = ff
 		return true
 	}
 	if rc := cli.Main([]string{"https://www.bilibili.com/video/BV1"}); rc != 0 {
 		t.Fatalf("expected 0 after auto-bootstrap, got %d (stderr=%s)", rc, errBuf.String())
 	}
-	if passedYt != "/managed/bin/yt-dlp" || passedFF != "/managed/bin/ffmpeg" {
-		t.Fatalf("expected managed paths threaded into RunOnce, got yt=%q ff=%q", passedYt, passedFF)
+	if passedFF != "/managed/bin/ffmpeg" {
+		t.Fatalf("expected managed ffmpeg path threaded into RunOnce, got ff=%q", passedFF)
 	}
 
 	// 3. --gui delegates to RunWebUIFn with merged CLI options

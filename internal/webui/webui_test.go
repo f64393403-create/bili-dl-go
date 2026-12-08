@@ -33,11 +33,9 @@ func setupWebUI(t *testing.T) string {
 	origStart := webui.StartCmdFn
 	origOpenWin := webui.OpenWindowFn
 	origOpenDir := webui.OpenDirFn
-	origFindYt := webui.FindYtDlpFn
+	origPickDir := webui.PickDirFn
 	origFindFF := webui.FindFFmpegFn
-	origFindA2 := webui.FindAria2cFn
 	origStagger := webui.BatchStagger
-	origBootYt := webui.BootstrapYtDlpFn
 	origBootFF := webui.BootstrapFFmpegFn
 	origUpdate := webui.UpdateDepsFn
 	origEnsureCookie := webui.EnsureCookieFn
@@ -56,11 +54,8 @@ func setupWebUI(t *testing.T) string {
 	t.Setenv("APPDATA", filepath.Join(tmpHome, "AppData"))
 	t.Setenv("LOCALAPPDATA", filepath.Join(tmpHome, "LocalAppData"))
 
-	webui.FindYtDlpFn = func() string { return "/managed/yt-dlp" }
 	webui.FindFFmpegFn = func() string { return "/managed/ffmpeg" }
-	webui.FindAria2cFn = func() string { return "/usr/bin/aria2c" }
 	webui.BatchStagger = 0
-	webui.BootstrapYtDlpFn = func(toolchain.Options, bool) toolchain.ToolResult { return toolchain.ToolResult{} }
 	webui.BootstrapFFmpegFn = func(toolchain.Options, bool) toolchain.ToolResult { return toolchain.ToolResult{} }
 	webui.EnsureCookieFn = func(string) cookiestore.EnsureResult {
 		return cookiestore.EnsureResult{Ready: true}
@@ -70,6 +65,7 @@ func setupWebUI(t *testing.T) string {
 	}
 	webui.OpenWindowFn = func(string) error { return nil }
 	webui.OpenDirFn = func(string) error { return nil }
+	webui.PickDirFn = func(string, string) (string, bool, error) { return "", true, nil }
 
 	t.Cleanup(func() {
 		webui.GOOS = origGOOS
@@ -78,11 +74,9 @@ func setupWebUI(t *testing.T) string {
 		webui.StartCmdFn = origStart
 		webui.OpenWindowFn = origOpenWin
 		webui.OpenDirFn = origOpenDir
-		webui.FindYtDlpFn = origFindYt
+		webui.PickDirFn = origPickDir
 		webui.FindFFmpegFn = origFindFF
-		webui.FindAria2cFn = origFindA2
 		webui.BatchStagger = origStagger
-		webui.BootstrapYtDlpFn = origBootYt
 		webui.BootstrapFFmpegFn = origBootFF
 		webui.UpdateDepsFn = origUpdate
 		webui.EnsureCookieFn = origEnsureCookie
@@ -95,24 +89,6 @@ func setupWebUI(t *testing.T) string {
 	})
 
 	return tmpHome
-}
-
-func TestParseProgressLine(t *testing.T) {
-	p1 := webui.ParseProgressLine("[download]  42.5% of 100.00MiB at 12.30MiB/s ETA 00:05")
-	if !p1.IsProgress || p1.Percent != 42.5 || p1.Speed != "12.30MiB/s" || p1.ETA != "00:05" {
-		t.Fatalf("unexpected progress parse: %+v", p1)
-	}
-	p2 := webui.ParseProgressLine("[download] 100% of 50.00MiB at Unknown B/s")
-	if !p2.IsProgress || p2.Percent != 100 || p2.Speed != "" || p2.ETA != "" {
-		t.Fatalf("unexpected 100%% parse: %+v", p2)
-	}
-	if p3 := webui.ParseProgressLine("[Merger] Merging formats into \"video.mp4\""); p3.IsProgress {
-		t.Fatalf("expected non-progress false, got %+v", p3)
-	}
-	pa := webui.ParseProgressLine("[#2089b0 4.2MiB/10.0MiB(42%) CN:8 DL:12.4MiB ETA:2s]")
-	if !pa.IsProgress || pa.Percent != 42 || pa.Speed != "12.4MiB/s" || pa.ETA != "2s" {
-		t.Fatalf("unexpected aria2c progress parse: %+v", pa)
-	}
 }
 
 func TestSecurityGuardsHostTokenAndCSRF(t *testing.T) {
@@ -162,7 +138,7 @@ func TestSecurityGuardsHostTokenAndCSRF(t *testing.T) {
 	}
 }
 
-func TestEndpointsSettingsCookiesOpenDirAndShutdown(t *testing.T) {
+func TestEndpointsSettingsCookiesOpenDirPickDirAndShutdown(t *testing.T) {
 	tmp := setupWebUI(t)
 	cfgPath := filepath.Join(tmp, "config.toml")
 	srv, err := webui.NewServer(webui.Config{ConfigPath: cfgPath, NoOpen: true})
@@ -189,7 +165,7 @@ func TestEndpointsSettingsCookiesOpenDirAndShutdown(t *testing.T) {
 		t.Fatalf("GET /api/state failed: %d", wState.Code)
 	}
 	var snap webui.StateSnapshot
-	if err := json.Unmarshal(wState.Body.Bytes(), &snap); err != nil || snap.Version != config.Version {
+	if err := json.Unmarshal(wState.Body.Bytes(), &snap); err != nil || snap.Version != config.Version || !snap.Toolchain.FFmpegReady {
 		t.Fatalf("invalid state snapshot: %+v, err=%v", snap, err)
 	}
 
@@ -262,7 +238,64 @@ func TestEndpointsSettingsCookiesOpenDirAndShutdown(t *testing.T) {
 		t.Fatalf("expected 400 on invalid dir kind, got %d", wOpenBad.Code)
 	}
 
-	// 5. POST /api/shutdown closes ShutdownDone
+	// 5. POST /api/pick-dir (native folder picker dialog: cancel, non-persist browse, persist quick-save, error, invalid kind)
+	if wPickGet := doAuth(http.MethodGet, "/api/pick-dir", ""); wPickGet.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on GET /api/pick-dir, got %d", wPickGet.Code)
+	}
+	if wPickBad := doAuth(http.MethodPost, "/api/pick-dir", `{"kind":"unknown"}`); wPickBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid pick-dir kind, got %d", wPickBad.Code)
+	}
+
+	// 5a. Cancelled folder dialog
+	webui.PickDirFn = func(string, string) (string, bool, error) {
+		return "", true, nil
+	}
+	wCancelPick := doAuth(http.MethodPost, "/api/pick-dir", `{"kind":"video","persist":true}`)
+	if wCancelPick.Code != http.StatusOK || !strings.Contains(wCancelPick.Body.String(), `"cancelled":true`) {
+		t.Fatalf("expected cancelled:true, got %d %s", wCancelPick.Code, wCancelPick.Body.String())
+	}
+
+	// 5b. Non-persisted Settings modal browse forwards custom current dir
+	pickedBrowseDir := filepath.Join(tmp, "picked_browse_audio")
+	var gotInitialDir string
+	webui.PickDirFn = func(initial, _ string) (string, bool, error) {
+		gotInitialDir = initial
+		return pickedBrowseDir, false, nil
+	}
+	browseReq, _ := json.Marshal(map[string]any{
+		"kind":    "audio",
+		"current": filepath.Join(tmp, "custom_start"),
+		"persist": false,
+	})
+	wBrowse := doAuth(http.MethodPost, "/api/pick-dir", string(browseReq))
+	if wBrowse.Code != http.StatusOK || gotInitialDir != filepath.Join(tmp, "custom_start") || !strings.Contains(wBrowse.Body.String(), "picked_browse_audio") {
+		t.Fatalf("browse pick-dir mismatch: code=%d init=%q body=%s", wBrowse.Code, gotInitialDir, wBrowse.Body.String())
+	}
+
+	// 5c. Persisted Download Studio quick-picker updates state AND config.toml immediately
+	pickedVideoDir := filepath.Join(tmp, "picked_new_videos")
+	webui.PickDirFn = func(initial, _ string) (string, bool, error) {
+		gotInitialDir = initial
+		return pickedVideoDir, false, nil
+	}
+	wPersistPick := doAuth(http.MethodPost, "/api/pick-dir", `{"kind":"video","persist":true}`)
+	if wPersistPick.Code != http.StatusOK || gotInitialDir != vDir {
+		t.Fatalf("persisted pick-dir failed: code=%d init=%q body=%s", wPersistPick.Code, gotInitialDir, wPersistPick.Body.String())
+	}
+	reloadedCfg, err := settings.Load(cfgPath)
+	if err != nil || reloadedCfg.VideoDir == nil || *reloadedCfg.VideoDir != pickedVideoDir {
+		t.Fatalf("expected config.toml video_dir updated to %q, got %+v (err=%v)", pickedVideoDir, reloadedCfg, err)
+	}
+
+	// 5d. Native picker failure returns 500 cleanly
+	webui.PickDirFn = func(string, string) (string, bool, error) {
+		return "", false, errors.New("dialog unavailable")
+	}
+	if wPickErr := doAuth(http.MethodPost, "/api/pick-dir", `{"kind":"video","persist":true}`); wPickErr.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on picker error, got %d", wPickErr.Code)
+	}
+
+	// 6. POST /api/shutdown closes ShutdownDone
 	if wShut := doAuth(http.MethodPost, "/api/shutdown", "{}"); wShut.Code != http.StatusOK {
 		t.Fatalf("shutdown failed: %d", wShut.Code)
 	}
@@ -276,11 +309,25 @@ func TestEndpointsSettingsCookiesOpenDirAndShutdown(t *testing.T) {
 func TestDownloadAndToolchainJobsAndIdleAutoShutdown(t *testing.T) {
 	tmp := setupWebUI(t)
 
-	// Stub DownloadFn to emit a progress line and succeed
+	// Stub DownloadFn to emit structured 4-stage progress events and succeed
 	webui.DownloadFn = func(u string, cfg downloader.DownloadConfig) downloader.DownloadResult {
+		if cfg.OnProgressEvent != nil {
+			cfg.OnProgressEvent(downloader.ProgressEvent{
+				Stage:      downloader.StageDownload,
+				StageIndex: 3,
+				StageTotal: 4,
+				StageLabel: "高速下载",
+				Percent:    65.0,
+				Downloaded: 13 << 20,
+				TotalBytes: 20 << 20,
+				SpeedBPS:   25 << 20,
+				ETASeconds: 1,
+				CDNHost:    "upos-sz-mirrorakam.akamaized.net",
+				Streams:    32,
+			})
+		}
 		if cfg.OnProgress != nil {
-			cfg.OnProgress("[download]  65.0% of 20.00MiB at 10.00MiB/s ETA 00:01")
-			cfg.OnProgress("[Merger] Merging formats")
+			cfg.OnProgress("muxing streams")
 		}
 		return downloader.DownloadResult{
 			Success:    true,
@@ -472,7 +519,7 @@ func TestLauncherCrossPlatform(t *testing.T) {
 func TestMainFlagsCancelAndJobErrorBranches(t *testing.T) {
 	tmp := setupWebUI(t)
 
-	// 1. Cancel endpoint & missing yt-dlp / missing cookie branches in runDownloadJob
+	// 1. Cancel endpoint & missing ffmpeg / missing cookie branches in runDownloadJob
 	srv, err := webui.NewServer(webui.Config{NoOpen: true})
 	if err != nil {
 		t.Fatal(err)
@@ -495,15 +542,7 @@ func TestMainFlagsCancelAndJobErrorBranches(t *testing.T) {
 		t.Fatalf("expected 200 on idle cancel, got %d", w.Code)
 	}
 
-	// Missing yt-dlp branch
-	webui.FindYtDlpFn = func() string { return "" }
-	if w := post("/api/download", `{"text":"https://bilibili.com/video/BV1"}`); w.Code != http.StatusAccepted {
-		t.Fatalf("expected 202, got %d", w.Code)
-	}
-	srv.WaitBackground()
-
-	// Missing cookie branch
-	webui.FindYtDlpFn = func() string { return "/managed/yt-dlp" }
+	// Missing cookie branch (with ffmpeg also absent -> auto-bootstrap attempted gracefully)
 	webui.FindFFmpegFn = func() string { return "" }
 	webui.EnsureCookieFn = func(string) cookiestore.EnsureResult { return cookiestore.EnsureResult{Ready: false} }
 	if w := post("/api/download", `{"text":"https://bilibili.com/video/BV1"}`); w.Code != http.StatusAccepted {
@@ -536,8 +575,14 @@ func TestMainFlagsCancelAndJobErrorBranches(t *testing.T) {
 		return cookiestore.EnsureResult{Ready: true, Uname: "cached_user"}
 	}
 	webui.DownloadFn = func(u string, cfg downloader.DownloadConfig) downloader.DownloadResult {
-		if cfg.OnProgress != nil {
-			cfg.OnProgress("[#1a2b3c 5.0MiB/10.0MiB(50%) CN:8 DL:15.0MiB ETA:1s]")
+		if cfg.OnProgressEvent != nil {
+			cfg.OnProgressEvent(downloader.ProgressEvent{
+				Stage:      downloader.StageDownload,
+				StageIndex: 3,
+				StageTotal: 4,
+				StageLabel: "高速下载",
+				Percent:    50,
+			})
 		}
 		return downloader.DownloadResult{Success: true, OutputPath: filepath.Join(tmp, "ok.mp4")}
 	}
@@ -554,7 +599,6 @@ func TestMainFlagsCancelAndJobErrorBranches(t *testing.T) {
 	}
 
 	// 2. webui.Main flag parsing with immediate shutdown via OpenWindowFn hook
-	// Note: pass --no-open=false via normal Run path by omitting --no-open and shutting down via signal/API
 	doneCh := make(chan int, 1)
 	webui.OpenWindowFn = func(launchURL string) error {
 		parts := strings.Split(launchURL, "/?token=")
@@ -570,6 +614,7 @@ func TestMainFlagsCancelAndJobErrorBranches(t *testing.T) {
 	go func() {
 		doneCh <- webui.Main([]string{
 			"-a", "-k",
+			"--jobs=2",
 			"--proxy=http://127.0.0.1:7890",
 			"--config=" + filepath.Join(tmp, "c.toml"),
 			"--cookie-dir=" + filepath.Join(tmp, "cookies"),

@@ -15,6 +15,7 @@ var (
 	StartCmdFn   = defaultStartCmd
 	OpenWindowFn = DefaultOpenWindow
 	OpenDirFn    = DefaultOpenDir
+	PickDirFn    = defaultPickDir
 )
 
 func defaultStartCmd(name string, args ...string) error {

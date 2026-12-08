@@ -1,43 +1,44 @@
 # bili-dl (Go Edition)
 
-> Cross-platform Bilibili downloader — a fast, single-binary Go wrapper around `yt-dlp` + `ffmpeg`.
+> Cross-platform Bilibili downloader — native Go WBI + multi-cloud CDN racing + 32-stream HTTP/2 Range engine with auto-managed `ffmpeg`.
 
 [![Go 1.22+](https://img.shields.io/badge/go-1.22+-00ADD8.svg)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-Download Bilibili videos and audio at the best available quality (up to
-1080p for non-premium accounts). Cross-platform, **zero external Go module
-dependencies**, single static binary, foobar2000-friendly audio output.
+Download Bilibili videos and audio at the highest unlocked quality. Cross-platform,
+**zero external Go module dependencies**, single static binary, native Windows
+folder picker dialog, and foobar2000-friendly audio output.
 
 ## Features
 
-- **Cookie-safe** — drop any `.txt` cookie export in the config directory, and
-  only Bilibili-domain entries are extracted. Other-site cookies are never
-  parsed, stored, or sent anywhere.
-- **Cookie-verified** — probes Bilibili's `nav` API with a browser User-Agent
-  to confirm your session is actually logged in before downloading, degrading
-  gracefully to local validation on network/WAF errors.
-- **foobar2000-friendly audio** — every produced M4A (both `-a` direct audio
-  and `--all` extracted audio) goes through a zero-loss `ffmpeg -c:a copy`
-  remux (`moov`-first + ISOM container). No re-encode, no quality loss,
-  instant playback in picky players.
-- **Zero manual setup** — if `yt-dlp` or `ffmpeg` is not already on your `PATH`,
-  `bili-dl` automatically downloads standalone binaries on first run, verifies
-  their SHA-256 checksums, and caches them per-user (no Python runtime needed).
-  Refresh anytime with `bili-dl --update-deps`.
-- **Zero Go dependencies** — Go standard library only (`go.mod` has zero third-party
-  modules). Compiles into a standalone native binary.
-- **Configurable** — set defaults in a TOML config file (`mode`, `proxy`,
-  `insecure`, output dirs, etc.); CLI flags override per-invocation.
-- **Desktop GUI & CLI** — includes a zero-dependency embedded desktop Web UI
-  (`bili-dl-gui.exe` on Windows with zero console popup, or `bili-dl --gui` on
-  any OS) featuring live SSE download progress, drag-and-drop Cookie `.txt`
-  import, batch URL queuing, and visual `config.toml` settings.
-- **Native Go Turbo Engine** — resolves Bilibili WBI + `playurl` streams directly
-  in Go (~0.25s startup), races Bilibili CDN mirrors to bypass throttled PCDN/MCDN
-  nodes, and downloads DASH video + audio simultaneously over **32 multiplexed
-  HTTP/2 Range streams (2 MiB chunks)** with direct `WriteAt` I/O, built-in
-  `http(s)://` + `socks5://` proxy support, and automatic `yt-dlp` fallback.
+- **Native Go Multi-Stream Engine** — resolves Bilibili WBI + PGC (`BV`, `av`,
+  `?p=N`, `b23.tv`, `ep`, `ss`) streams directly in Go (~0.25s startup), races
+  Bilibili CDN mirrors to bypass throttled PCDN/MCDN nodes, and downloads DASH
+  video + audio simultaneously over **32 multiplexed HTTP/2 Range streams (2 MiB
+  chunks)** with direct `WriteAt` I/O and built-in `http(s)://` + `socks5://`
+  proxy support.
+- **Desktop GUI & Native Windows Folder Picker** — includes a zero-dependency
+  embedded desktop Web UI (`bili-dl-gui.exe` on Windows with zero console popup,
+  or `bili-dl --gui` on any OS) featuring a native Windows 10/11 Explorer folder
+  picker dialog (`IFileOpenDialog` COM + `SHBrowseForFolderW` fallback) to choose
+  your video/audio output directory in one click, live 4-stage SSE progress,
+  drag-and-drop Cookie `.txt` import, batch URL queuing, and visual `config.toml`
+  settings.
+- **Cookie-safe** — drop any `.txt` cookie export (either Netscape format or raw
+  `key=value; ...` HTTP `Cookie` header string) in the config directory, and only
+  Bilibili entries are extracted. Other-site cookies are never stored or sent
+  anywhere.
+- **Cookie-verified** — probes Bilibili's `nav` API with a browser User-Agent to
+  confirm your session is logged in before downloading, degrading gracefully to
+  local validation on network/WAF errors.
+- **foobar2000-friendly audio** — every produced M4A (both `-a` direct audio and
+  `--all` extracted audio) goes through a zero-loss `ffmpeg -c:a copy -movflags +faststart`
+  remux (`moov`-first + ISOM container). No re-encode, no quality loss, instant
+  playback in picky players.
+- **Zero manual setup** — if `ffmpeg` is not already on your `PATH`, `bili-dl`
+  automatically downloads a standalone static `ffmpeg` binary on first run,
+  verifies its SHA-256 checksum, and caches it per-user. Refresh anytime with
+  `bili-dl --update-deps`.
 - **4-Stage Visual Progress Bar** — visualizes `[1/4 解析视频]` → `[2/4 优选节点]` →
   `[3/4 高速下载]` → `[4/4 无损封装]` with a live terminal progress bar, clean 10%
   milestone snapshots in non-TTY/CI logs, and a 4-step pipeline stepper in the
@@ -59,22 +60,23 @@ go build -trimpath -ldflags="-s -w" -o bili-dl ./cmd/bili-dl
 make build-windows
 ```
 
-**No separate `yt-dlp` or `ffmpeg` setup required:** on first run, if either
-tool is missing from `PATH`, `bili-dl` automatically downloads and SHA-256-verifies
-standalone binaries into your user data directory (`%LOCALAPPDATA%\bili-dl\bin`
-on Windows, `~/Library/Application Support/bili-dl/bin` on macOS,
-`~/.local/share/bili-dl/bin` on Linux), honoring `--proxy` / `config.toml` /
-`HTTPS_PROXY` (and optional `BILI_DL_YTDLP_MIRROR` / `BILI_DL_FFMPEG_MIRROR`
-mirror base URLs). Existing `PATH` installations are reused automatically; run
-`bili-dl --update-deps` anytime to fetch or update managed binaries.
+**No external downloader runtime required:** stream extraction, WBI signing,
+multi-CDN racing, and multi-stream HTTP/2 downloading run 100% natively in Go.
+For lossless MP4 stream merging and M4A `+faststart` remuxing, if `ffmpeg` is
+missing from `PATH`, `bili-dl` automatically downloads and SHA-256-verifies a
+standalone static `ffmpeg` binary into your user data directory
+(`%LOCALAPPDATA%\bili-dl\bin` on Windows, `~/Library/Application Support/bili-dl/bin`
+on macOS, `~/.local/share/bili-dl/bin` on Linux), honoring `--proxy` /
+`config.toml` / `HTTPS_PROXY` (and optional `BILI_DL_FFMPEG_MIRROR`).
 
 ## Quick start
 
 ### Cookies (one-time)
 
-Bilibili requires a login cookie. Both **Netscape format** (Cookie-Editor,
-Get cookies.txt, etc.) and raw **HTTP `Cookie` header strings** (`key=value; ...`
-copied from browser DevTools Network headers, e.g. `cookie.txt`) are supported:
+Bilibili requires a login cookie for 1080p+ streams. Both **Netscape format**
+(Cookie-Editor, Get cookies.txt, etc.) and raw **HTTP `Cookie` header strings**
+(`key=value; ...` copied from browser DevTools Network headers, e.g. `cookie.txt`)
+are supported:
 
 1. Log in to [bilibili.com](https://www.bilibili.com)
 2. Export or copy cookies in either format:
@@ -104,7 +106,7 @@ thereafter. Override with `--cookie-dir`.
 ### Download
 
 ```bash
-bili-dl-gui.exe                                  # Windows desktop UI (double-click, no console window)
+bili-dl-gui.exe                                  # Windows desktop UI (double-click, native folder picker, no console window)
 bili-dl --gui                                    # launch desktop UI from CLI on any OS
 bili-dl                                          # interactive terminal REPL
 bili-dl https://www.bilibili.com/video/BV...     # one-shot (video + audio)
@@ -114,13 +116,16 @@ bili-dl --batch-file urls.txt                    # batch: download all URLs in f
 bili-dl -j 2 --batch-file urls.txt               # parallel batch (up to 4 workers)
 ```
 
-| OS | Videos | Audio |
+| OS | Default Videos | Default Audio |
 |---|---|---|
 | Windows | `~/Videos/bilibili_videos` | `~/Music/bilibili_audio` |
 | macOS | `~/Movies/bilibili_videos` | `~/Music/bilibili_audio` |
 | Linux | `~/Downloads/bilibili_videos` | `~/Downloads/bilibili_audio` |
 
-Override with `--output-dir` / `--audio-dir`.
+In `bili-dl-gui.exe` / `bili-dl --gui`, click **「选择保存目录...」** on the main
+Download Studio card (or **「浏览...」** inside Settings) to choose any output
+folder via the native OS folder picker dialog, or override on the CLI with
+`--output-dir` / `--audio-dir`.
 
 ### Config file
 
@@ -164,10 +169,10 @@ bili-dl --batch-file urls.txt
 | `-a`, `--audio` | audio only (M4A, faststart ISOM) |
 | `-k`, `--insecure` | skip TLS certificate verification |
 | `-j`, `--jobs N` | parallel batch download workers, `1-4` (default: `1`) |
-| `--proxy URL` | proxy for yt-dlp (env: `HTTPS_PROXY`/`HTTP_PROXY`) |
+| `--proxy URL` | HTTP/HTTPS/SOCKS5 proxy URL (env: `HTTPS_PROXY`/`HTTP_PROXY`) |
 | `--no-color` | disable colored output (also: `NO_COLOR` env var) |
 | `--gui` | launch desktop Web UI window |
-| `--update-deps` | download or update managed `yt-dlp` and `ffmpeg` binaries |
+| `--update-deps` | download or update managed static `ffmpeg` binary |
 | `--config FILE` | override config file path |
 | `--batch-file FILE` | download URLs listed in a text file |
 | `--cookie-dir DIR` | override cookie directory |
@@ -178,18 +183,18 @@ bili-dl --batch-file urls.txt
 
 ## Privacy
 
-- Only Bilibili-domain cookie lines are kept; all others are discarded in
-  memory — never written to disk or sent anywhere.
-- Network requests go only to `api.bilibili.com` (login probe), the URLs you
-  provide (via `yt-dlp`), and GitHub Releases if `yt-dlp`/`ffmpeg` need to be
+- Only Bilibili cookie entries are kept; all others are discarded in memory —
+  never written to disk or sent anywhere.
+- Network requests go only to `api.bilibili.com` / Bilibili CDN mirrors (stream
+  resolution and media download), and GitHub Releases if `ffmpeg` needs to be
   bootstrapped on first run (or via `--update-deps`). No telemetry, no analytics.
 - `cookies_bilibili.txt` is backed up with a timestamp before any overwrite.
 
 ## Limitations
 
-- **Single video only** — `--no-playlist` is always passed, so multi-P
-  videos, collections, and favourites are not downloaded as a batch. Give
-  each part's URL separately (or list them in a `--batch-file`).
+- **Single part per URL** — multi-P videos (`?p=1`, `?p=2`), collections, and
+  favourites download the addressed part rather than the whole playlist. List
+  multiple part URLs in a `--batch-file` when needed.
 - **Bounded batch concurrency** — `--jobs` is capped at `4` with staggered worker
   starts to avoid triggering Bilibili rate-limit (`HTTP 412`) blocks.
 - **Re-downloading overwrites** — running the same URL twice re-downloads and
@@ -197,7 +202,6 @@ bili-dl --batch-file urls.txt
 
 ## License
 
-[MIT](LICENSE). `bili-dl` is a wrapper around
-[`yt-dlp`](https://github.com/yt-dlp/yt-dlp) (Unlicense) and
-[`ffmpeg`](https://ffmpeg.org) (LGPL/GPL), which are either reused from `PATH`
-or downloaded separately onto your machine on first run.
+[MIT](LICENSE). Optional container muxing uses [`ffmpeg`](https://ffmpeg.org)
+(LGPL/GPL), which is either reused from `PATH` or downloaded separately onto
+your machine on first run.

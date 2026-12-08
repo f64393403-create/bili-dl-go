@@ -1,5 +1,5 @@
 // Package toolchain manages automatic discovery, on-demand downloading, SHA-256
-// verification, and updates for standalone yt-dlp and ffmpeg binaries.
+// verification, and updates for the standalone static ffmpeg binary.
 //
 // Pure logic — returns structured result structs + []config.Message and never
 // imports or calls ui functions directly.
@@ -27,7 +27,6 @@ import (
 )
 
 const (
-	maxSumsBytes   = 1 << 20   // 1 MiB cap for SHA2-256SUMS manifest
 	maxBinaryBytes = 256 << 20 // 256 MiB cap for binary / decompressed stream
 	ffmpegStamp    = "ffmpeg.version"
 )
@@ -38,7 +37,6 @@ var (
 	GOARCH           = runtime.GOARCH
 	LookPathFn       = exec.LookPath
 	NewHTTPClientFn  = DefaultNewHTTPClient
-	YtDlpAssetForFn  = YtDlpAssetFor
 	FFmpegAssetForFn = FFmpegAssetFor
 )
 
@@ -54,7 +52,6 @@ type Options struct {
 	BinDir        string
 	Proxy         string
 	Insecure      bool
-	YtDlpBaseURL  string
 	FFmpegBaseURL string
 }
 
@@ -67,37 +64,8 @@ type ToolResult struct {
 // UpdateResult holds the outcome of an explicit --update-deps operation.
 type UpdateResult struct {
 	Success    bool
-	YtDlpPath  string
 	FFmpegPath string
 	Messages   []config.Message
-}
-
-// YtDlpAssetFor maps (goos, goarch) to the standalone yt-dlp release asset name
-// and local executable filename.
-func YtDlpAssetFor(goos, goarch string) (assetName, localName string, ok bool) {
-	switch goos {
-	case "windows":
-		switch goarch {
-		case "amd64":
-			return "yt-dlp.exe", "yt-dlp.exe", true
-		case "arm64":
-			return "yt-dlp_arm64.exe", "yt-dlp.exe", true
-		case "386":
-			return "yt-dlp_x86.exe", "yt-dlp.exe", true
-		}
-	case "darwin":
-		if goarch == "amd64" || goarch == "arm64" {
-			return "yt-dlp_macos", "yt-dlp", true
-		}
-	case "linux":
-		switch goarch {
-		case "amd64":
-			return "yt-dlp_linux", "yt-dlp", true
-		case "arm64":
-			return "yt-dlp_linux_aarch64", "yt-dlp", true
-		}
-	}
-	return "", "", false
 }
 
 // FFmpegAssetFor maps (goos, goarch) to the pinned ffmpeg-static b6.1.1 .gz asset
@@ -192,16 +160,6 @@ func resolveBinDir(binDir string) string {
 	return paths.BinDir()
 }
 
-func resolveYtDlpBase(override string) string {
-	if override != "" {
-		return strings.TrimRight(override, "/")
-	}
-	if env := os.Getenv("BILI_DL_YTDLP_MIRROR"); env != "" {
-		return strings.TrimRight(env, "/")
-	}
-	return config.YtDlpReleaseBaseURL
-}
-
 func resolveFFmpegBase(override string) string {
 	if override != "" {
 		return strings.TrimRight(override, "/")
@@ -224,15 +182,6 @@ func isUsableFile(p string) bool {
 	return err == nil && !fi.IsDir() && fi.Size() > 0
 }
 
-// FindManagedYtDlp returns the managed yt-dlp binary path if installed, or "".
-func FindManagedYtDlp(binDir string) string {
-	p := filepath.Join(resolveBinDir(binDir), executableName("yt-dlp"))
-	if isUsableFile(p) {
-		return p
-	}
-	return ""
-}
-
 // FindManagedFFmpeg returns the managed ffmpeg binary path if installed, or "".
 func FindManagedFFmpeg(binDir string) string {
 	p := filepath.Join(resolveBinDir(binDir), executableName("ffmpeg"))
@@ -240,18 +189,6 @@ func FindManagedFFmpeg(binDir string) string {
 		return p
 	}
 	return ""
-}
-
-// FindYtDlp locates yt-dlp, checking the managed BinDir first and falling back to PATH.
-func FindYtDlp() string {
-	if p := FindManagedYtDlp(""); p != "" {
-		return p
-	}
-	p, err := LookPathFn("yt-dlp")
-	if err != nil {
-		return ""
-	}
-	return p
 }
 
 // FindFFmpeg locates ffmpeg, checking the managed BinDir first and falling back to PATH.
@@ -266,49 +203,12 @@ func FindFFmpeg() string {
 	return p
 }
 
-// ParseSHA256Sums extracts the expected hex SHA-256 digest for targetFile from a
-// standard GNU coreutils SHA2-256SUMS manifest.
-func ParseSHA256Sums(manifest, targetFile string) (string, error) {
-	lines := strings.Split(strings.ReplaceAll(manifest, "\r\n", "\n"), "\n")
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-		hash := strings.ToLower(fields[0])
-		name := strings.TrimPrefix(fields[1], "*")
-		if name == targetFile && len(hash) == 64 {
-			if _, err := hex.DecodeString(hash); err == nil {
-				return hash, nil
-			}
-		}
-	}
-	return "", fmt.Errorf("SHA2-256SUMS 中未找到 %s 的校验值", targetFile)
-}
-
 func randomHex8() string {
 	var b [4]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "00000000"
 	}
 	return hex.EncodeToString(b[:])
-}
-
-func fileSHA256(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func doGet(client *http.Client, targetURL string) (*http.Response, error) {
@@ -340,136 +240,13 @@ func replaceExecutable(tempPath, destPath string) error {
 	return os.Rename(tempPath, destPath)
 }
 
-// BootstrapYtDlp downloads (or updates when forceUpdate is true) the standalone
-// yt-dlp binary into BinDir and verifies it against upstream SHA2-256SUMS.
-func BootstrapYtDlp(opts Options, forceUpdate bool) ToolResult {
-	asset, localName, ok := YtDlpAssetForFn(GOOS, GOARCH)
-	if !ok {
-		return ToolResult{
-			Messages: []config.Message{
-				{Level: "error", Text: fmt.Sprintf("[错误] 当前平台 (%s/%s) 暂不支持自动下载 yt-dlp，请手动安装", GOOS, GOARCH)},
-			},
-		}
-	}
-
-	binDir := resolveBinDir(opts.BinDir)
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		return ToolResult{
-			Messages: []config.Message{
-				{Level: "error", Text: fmt.Sprintf("[错误] 无法创建组件目录 %s: %v", binDir, err)},
-			},
-		}
-	}
-
-	client, err := NewHTTPClientFn(opts.Proxy, opts.Insecure)
-	if err != nil {
-		return ToolResult{
-			Messages: []config.Message{
-				{Level: "error", Text: fmt.Sprintf("[错误] 下载器初始化失败: %v", err)},
-			},
-		}
-	}
-
-	var msgs []config.Message
-	if forceUpdate {
-		msgs = append(msgs, config.Message{Level: "info", Text: fmt.Sprintf("[组件] 正在检查并更新 yt-dlp (%s)...", asset)})
-	} else {
-		msgs = append(msgs, config.Message{Level: "info", Text: fmt.Sprintf("[组件] 未检测到 yt-dlp，正在自动下载独立运行版 (%s)...", asset)})
-	}
-
-	baseURL := resolveYtDlpBase(opts.YtDlpBaseURL)
-	sumsResp, err := doGet(client, baseURL+"/SHA2-256SUMS")
-	if err != nil {
-		msgs = append(msgs, config.Message{Level: "error", Text: fmt.Sprintf("[错误] 获取 yt-dlp 校验文件失败: %v", err)})
-		return ToolResult{Messages: msgs}
-	}
-	sumsBytes, readErr := io.ReadAll(io.LimitReader(sumsResp.Body, maxSumsBytes))
-	_ = sumsResp.Body.Close()
-	if readErr != nil {
-		msgs = append(msgs, config.Message{Level: "error", Text: fmt.Sprintf("[错误] 读取 yt-dlp 校验文件失败: %v", readErr)})
-		return ToolResult{Messages: msgs}
-	}
-
-	expectedSHA, err := ParseSHA256Sums(string(sumsBytes), asset)
-	if err != nil {
-		msgs = append(msgs, config.Message{Level: "error", Text: fmt.Sprintf("[错误] 解析 yt-dlp 校验值失败: %v", err)})
-		return ToolResult{Messages: msgs}
-	}
-
-	destPath := filepath.Join(binDir, localName)
-	if forceUpdate && isUsableFile(destPath) {
-		if curSHA, shaErr := fileSHA256(destPath); shaErr == nil && strings.EqualFold(curSHA, expectedSHA) {
-			if GOOS != "windows" {
-				_ = os.Chmod(destPath, 0o755)
-			}
-			msgs = append(msgs, config.Message{Level: "ok", Text: fmt.Sprintf("[OK] yt-dlp 已是最新版本 -> %s", destPath)})
-			return ToolResult{Path: destPath, Messages: msgs}
-		}
-	}
-
-	binResp, err := doGet(client, baseURL+"/"+asset)
-	if err != nil {
-		msgs = append(msgs, config.Message{Level: "error", Text: fmt.Sprintf("[错误] 下载 yt-dlp 失败: %v", err)})
-		return ToolResult{Messages: msgs}
-	}
-
-	tempPath := filepath.Join(binDir, fmt.Sprintf("_temp_%s_%s", localName, randomHex8()))
-	outFile, err := os.OpenFile(tempPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
-	if err != nil {
-		_ = binResp.Body.Close()
-		msgs = append(msgs, config.Message{Level: "error", Text: fmt.Sprintf("[错误] 创建临时文件失败: %v", err)})
-		return ToolResult{Messages: msgs}
-	}
-
-	hasher := sha256.New()
-	written, copyErr := io.Copy(io.MultiWriter(outFile, hasher), io.LimitReader(binResp.Body, maxBinaryBytes))
-	closeErr := outFile.Close()
-	_ = binResp.Body.Close()
-
-	if copyErr != nil || closeErr != nil || written == 0 {
-		_ = os.Remove(tempPath)
-		errDetail := copyErr
-		if errDetail == nil {
-			errDetail = closeErr
-		}
-		if errDetail == nil {
-			errDetail = errors.New("空响应内容")
-		}
-		msgs = append(msgs, config.Message{Level: "error", Text: fmt.Sprintf("[错误] 下载 yt-dlp 写入失败: %v", errDetail)})
-		return ToolResult{Messages: msgs}
-	}
-
-	actualSHA := hex.EncodeToString(hasher.Sum(nil))
-	if !strings.EqualFold(actualSHA, expectedSHA) {
-		_ = os.Remove(tempPath)
-		msgs = append(msgs, config.Message{
-			Level: "error",
-			Text:  fmt.Sprintf("[错误] yt-dlp SHA-256 校验失败（期望 %s，实际 %s）", expectedSHA[:12], actualSHA[:12]),
-		})
-		return ToolResult{Messages: msgs}
-	}
-
-	if err := replaceExecutable(tempPath, destPath); err != nil {
-		_ = os.Remove(tempPath)
-		msgs = append(msgs, config.Message{Level: "error", Text: fmt.Sprintf("[错误] 安装 yt-dlp 失败: %v", err)})
-		return ToolResult{Messages: msgs}
-	}
-
-	action := "已自动准备就绪"
-	if forceUpdate {
-		action = "已更新至最新版本"
-	}
-	msgs = append(msgs, config.Message{Level: "ok", Text: fmt.Sprintf("[OK] yt-dlp %s -> %s", action, destPath)})
-	return ToolResult{Path: destPath, Messages: msgs}
-}
-
 // BootstrapFFmpeg downloads, SHA-256 verifies, and gunzips the static ffmpeg binary
 // into BinDir. When forceUpdate is false, failures emit "warn" messages so callers
 // can degrade gracefully without aborting video downloads.
 func BootstrapFFmpeg(opts Options, forceUpdate bool) ToolResult {
 	failLevel := "warn"
 	failPrefix := "[警告]"
-	failSuffix := "，将跳过音频提取与容器修复"
+	failSuffix := "，将降级为单文件直下模式并跳过容器重封装"
 	if forceUpdate {
 		failLevel = "error"
 		failPrefix = "[错误]"
@@ -580,19 +357,12 @@ func BootstrapFFmpeg(opts Options, forceUpdate bool) ToolResult {
 	return ToolResult{Path: destPath, Messages: msgs}
 }
 
-// UpdateAll installs or updates both yt-dlp and ffmpeg in BinDir (used by --update-deps).
+// UpdateAll installs or updates the managed static ffmpeg binary in BinDir (used by --update-deps).
 func UpdateAll(opts Options) UpdateResult {
-	var msgs []config.Message
-	ytRes := BootstrapYtDlp(opts, true)
-	msgs = append(msgs, ytRes.Messages...)
-
 	ffRes := BootstrapFFmpeg(opts, true)
-	msgs = append(msgs, ffRes.Messages...)
-
 	return UpdateResult{
-		Success:    ytRes.Path != "" && ffRes.Path != "",
-		YtDlpPath:  ytRes.Path,
+		Success:    ffRes.Path != "",
 		FFmpegPath: ffRes.Path,
-		Messages:   msgs,
+		Messages:   ffRes.Messages,
 	}
 }

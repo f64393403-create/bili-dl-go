@@ -44,7 +44,7 @@ func FormatHelp() string {
                [--output-dir DIR] [--audio-dir DIR] [--config FILE]
                [--batch-file FILE] [url]
 
-Cross-platform Bilibili downloader (auto-managed yt-dlp + ffmpeg).
+Cross-platform Bilibili downloader (native Go engine + auto-managed ffmpeg).
 
 positional arguments:
   url                Bilibili video URL
@@ -59,7 +59,7 @@ options:
   -j, --jobs N       parallel batch download workers, 1-%d (default: %d)
   --no-color         disable colored output (also disabled by NO_COLOR env var or non-TTY)
   --gui              launch desktop Web UI window
-  --update-deps      download or update managed yt-dlp and ffmpeg binaries
+  --update-deps      download or update managed static ffmpeg binary
   --proxy URL        proxy URL for downloads (env: HTTP_PROXY, HTTPS_PROXY)
   --cookie-dir DIR   override cookie directory (default: %s)
   --output-dir DIR   override video output directory

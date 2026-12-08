@@ -14,9 +14,9 @@
         <div class="brand-logo" aria-hidden="true">B</div>
         <div>
           <div class="brand-title">
-            bili-dl <span class="version-pill" id="versionBadge">v0.2.9</span>
+            bili-dl <span class="version-pill" id="versionBadge">v0.3.0</span>
           </div>
-          <div class="brand-sub">零依赖跨平台 B 站音视频下载器 · foobar2000 无损容器重封装</div>
+          <div class="brand-sub">零依赖原生 Go 多流加速下载器 · foobar2000 无损容器重封装</div>
         </div>
       </div>
 
@@ -25,7 +25,7 @@
           <span class="dot" id="cookieDot"></span>
           <span id="cookieStatusText">检查 Cookie...</span>
         </button>
-        <button type="button" class="status-pill" id="toolchainPill" title="点击检查或更新托管的 yt-dlp / ffmpeg 组件">
+        <button type="button" class="status-pill" id="toolchainPill" title="点击检查或更新托管的 ffmpeg 组件">
           <span class="dot" id="toolchainDot"></span>
           <span id="toolchainStatusText">组件检测中...</span>
         </button>
@@ -33,7 +33,7 @@
 
       <div class="header-actions">
         <button type="button" class="btn btn-ghost" id="btnOpenCookieModal">导入 Cookie</button>
-        <button type="button" class="btn btn-ghost" id="btnUpdateDeps">更新组件</button>
+        <button type="button" class="btn btn-ghost" id="btnUpdateDeps">更新 ffmpeg</button>
         <button type="button" class="btn btn-ghost" id="btnOpenSettings">设置</button>
         <button type="button" class="btn btn-danger-outline" id="btnQuit" title="关闭后台服务并退出">退出</button>
       </div>
@@ -77,9 +77,22 @@
           id="urlInput"
           class="url-textarea"
           rows="5"
-          placeholder="https://www.bilibili.com/video/BV1xx411c7mD&#10;# 也可一次粘贴多个链接，按顺序逐个下载"
+          placeholder="https://www.bilibili.com/video/BV1xx411c7mD&#10;# 也可一次粘贴多个链接，按顺序或并发下载"
           spellcheck="false"
         ></textarea>
+
+        <!-- Output Directory Selector -->
+        <div class="output-dir-bar">
+          <div class="output-dir-info">
+            <span class="output-dir-label" id="activeOutputDirLabel">视频保存目录</span>
+            <span class="output-dir-path" id="activeOutputDirPath">加载中...</span>
+          </div>
+          <div class="output-dir-actions">
+            <button type="button" class="btn btn-secondary btn-sm" id="btnPickOutputDir" title="弹出系统原生文件夹选择框更改保存目录">
+              选择保存目录...
+            </button>
+          </div>
+        </div>
 
         <!-- Primary Actions -->
         <div class="action-row">
@@ -209,17 +222,26 @@
 
         <div class="form-group">
           <label class="field-label" for="cfgVideoDir">视频保存目录（video_dir）</label>
-          <input type="text" id="cfgVideoDir" class="text-input" spellcheck="false" />
+          <div class="input-with-btn">
+            <input type="text" id="cfgVideoDir" class="text-input" spellcheck="false" />
+            <button type="button" class="btn btn-secondary" data-pick-dir="video" data-target-input="cfgVideoDir">浏览...</button>
+          </div>
         </div>
 
         <div class="form-group">
           <label class="field-label" for="cfgAudioDir">音频保存目录（audio_dir）</label>
-          <input type="text" id="cfgAudioDir" class="text-input" spellcheck="false" />
+          <div class="input-with-btn">
+            <input type="text" id="cfgAudioDir" class="text-input" spellcheck="false" />
+            <button type="button" class="btn btn-secondary" data-pick-dir="audio" data-target-input="cfgAudioDir">浏览...</button>
+          </div>
         </div>
 
         <div class="form-group">
           <label class="field-label" for="cfgCookieDir">Cookie 目录（cookie_dir）</label>
-          <input type="text" id="cfgCookieDir" class="text-input" spellcheck="false" />
+          <div class="input-with-btn">
+            <input type="text" id="cfgCookieDir" class="text-input" spellcheck="false" />
+            <button type="button" class="btn btn-secondary" data-pick-dir="cookie" data-target-input="cfgCookieDir">浏览...</button>
+          </div>
         </div>
 
         <div class="form-group">

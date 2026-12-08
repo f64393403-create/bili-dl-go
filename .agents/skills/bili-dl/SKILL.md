@@ -1,20 +1,24 @@
 ---
 name: bili-dl
 description: >-
-  Download Bilibili (bilibili.com / BV...) videos and lossless foobar2000-ready
-  M4A audio, run sequential batch downloads, import and verify Bilibili login
-  cookies (both Netscape format and semicolon-delimited HTTP Cookie header
-  strings such as cookie.txt), manage standalone yt-dlp/ffmpeg binaries, launch
-  the desktop Web UI, or build/test/cross-compile the bili-dl-go codebase
-  (including consoleless Windows bili-dl-gui.exe). Use whenever the user shares
-  a Bilibili URL, asks to download Bilibili video/audio, configures Bilibili
-  cookies, or works on bili-dl / bili-dl-gui.
+  Download Bilibili (bilibili.com / BV... / av... / ep... / ss... / b23.tv)
+  videos and lossless foobar2000-ready M4A audio via the pure-Go multi-CDN
+  32-stream HTTP/2 engine, run sequential or parallel batch downloads, import
+  and verify Bilibili login cookies (both Netscape format and
+  semicolon-delimited HTTP Cookie header strings such as cookie.txt), manage
+  standalone static ffmpeg binaries, launch the desktop Web UI (with native
+  Windows folder picker dialog), or build/test/cross-compile the bili-dl-go
+  codebase (including consoleless Windows bili-dl-gui.exe). Use whenever the
+  user shares a Bilibili URL, asks to download Bilibili video/audio, configures
+  Bilibili cookies, or works on bili-dl / bili-dl-gui.
 ---
 
 # bili-dl Skill
 
-Operate and build `bili-dl` — the zero-dependency Go Bilibili video/audio
-downloader and embedded desktop Web UI around auto-managed `yt-dlp` and `ffmpeg`.
+Operate and build `bili-dl` — the zero-dependency native Go Bilibili video/audio
+downloader (WBI + PGC stream resolution, 2-tier UPOS CDN mirror racing, 32-stream
+HTTP/2 Range engine, auto-managed static `ffmpeg`, and embedded desktop Web UI
+with native Windows folder picker).
 
 > [!CAUTION]
 > **Cookie secrecy:** Never print raw `SESSDATA`, `bili_jct`, or full cookie file
@@ -45,9 +49,9 @@ newer) and forwards all flags:
 
 ## 2. Cookie Setup & Verification (`cookie.txt` & Netscape)
 
-Bilibili requires an authenticated `SESSDATA` cookie for 1080p streams and login
+Bilibili requires an authenticated `SESSDATA` cookie for 1080p+ streams and login
 verification. `bili-dl` natively supports **two input formats** and normalizes
-both into 7-column Netscape `cookies_bilibili.txt` (`0600`) for `yt-dlp`:
+both into 7-column Netscape `cookies_bilibili.txt` (`0600`):
 
 1. **HTTP `Cookie` header string (`cookie.txt` / DevTools copy):**
    - Single-line or multi-line `key=value; key2=value2` text (optional `Cookie:`
@@ -118,27 +122,28 @@ Create a UTF-8 `.txt` list (one URL per line, `#` for comments) and run:
 <path/to/this/skill>/scripts/bili-dl-run.sh -j 2 --batch-file urls.txt
 ```
 
-### Native Go Turbo Engine & Fallback Acceleration
+### Native Go Multi-Stream Engine
 
-- **Native Go WBI + HTTP/2 Multi-Stream Engine (default for `BV...`, `av...`, `?p=N`, `b23.tv`):**
-  1. **Parallel WBI + `playurl` resolution (~0.2–0.3s):** resolves highest unlocked DASH video/audio URLs directly in Go stdlib without waiting for Python cold startup.
-  2. **2-Tier CDN Mirror Sprint:** tests GeoDNS primary + `backup_url` nodes first (~200ms fast path if >= 6 MiB/s), and automatically sweeps 12 official Bilibili UPOS CDN clusters (with bounded concurrency and cached DNS) if the assigned node is throttled or on slow PCDN/MCDN.
-  3. **32-Stream HTTP/2 × 2 MiB Range Engine:** multiplexes 2 MiB Range chunks (sized to Bilibili/Akamai's burst window) across up to 32 concurrent streams, writing directly to pre-sized file offsets via `WriteAt` with automatic per-chunk backup-mirror failover and built-in `http(s)://` + `socks5://` proxy support.
-  4. **Parallel Muxing:** in `--all` mode, MP4 stream copy and M4A `+faststart` remuxing run concurrently directly from the downloaded DASH tracks.
-- **Automatic `yt-dlp` fallback:** non-standard URLs (e.g. Bangumi `ep`/`ss`) seamlessly fall back to single-pass `yt-dlp` (`--print-to-file`, 10 MiB HTTP chunks, or auto-detected `aria2c -x 8`).
+All supported Bilibili URLs (`BV...`, `av...`, `?p=N`, `b23.tv/...`, and Bangumi
+`ep...` / `ss...`) execute through the 100% native Go standard-library engine
+(no Python or third-party downloader process needed):
+1. **Parallel WBI / PGC `playurl` resolution (~0.2–0.3s):** resolves highest unlocked DASH video/audio streams directly in Go.
+2. **2-Tier CDN Mirror Sprint:** probes GeoDNS primary + `backup_url` nodes first (~200ms fast path if >= 6 MiB/s), and automatically sweeps 12 official Bilibili UPOS CDN clusters (with bounded concurrency and cached DNS) if the assigned node is throttled or on slow PCDN/MCDN.
+3. **32-Stream HTTP/2 × 2 MiB Range Engine:** multiplexes 2 MiB Range chunks across up to 32 concurrent streams, writing directly to pre-sized file offsets via `os.File.WriteAt` with automatic per-chunk backup-mirror failover and built-in `http(s)://` + `socks5://` proxy support.
+4. **Parallel Lossless Muxing:** in `--all` mode, MP4 stream copy and M4A `+faststart` remuxing run concurrently directly from the downloaded DASH tracks.
 
-### Managed `yt-dlp` & `ffmpeg` Dependencies
+### Managed Static `ffmpeg` Dependency
 
-`bili-dl` reuses `yt-dlp`/`ffmpeg` from its managed user bin directory or `PATH`,
-and automatically downloads + SHA-256-verifies standalone binaries on first run.
-To explicitly install or update them:
+`bili-dl` reuses `ffmpeg` from its managed user bin directory or `PATH`, and
+automatically downloads + SHA-256-verifies a standalone static `ffmpeg` binary on
+first run. To explicitly install or update it:
 
 ```bash
 <path/to/this/skill>/scripts/bili-dl-run.sh --update-deps
 ```
 
-Optional mirror overrides when GitHub Releases is slow or blocked:
-`BILI_DL_YTDLP_MIRROR` and `BILI_DL_FFMPEG_MIRROR`.
+Optional mirror override when GitHub Releases is slow or blocked:
+`BILI_DL_FFMPEG_MIRROR`.
 
 ### Default Directories by OS
 
@@ -155,27 +160,29 @@ Optional mirror overrides when GitHub Releases is slow or blocked:
   validation, other `.txt` files in `--cookie-dir` are not re-imported. Always
   use [import-cookie.sh](./scripts/import-cookie.sh) (or the GUI's **导入 Cookie**
   modal) when replacing an existing valid cookie with a newer `cookie.txt`.
-- **Single-part (`--no-playlist`) by design:** Multi-P videos (`?p=1`, `?p=2`),
-  collections, and favorites download only the addressed part. Enumerate each
-  part URL in a `--batch-file` when the user wants multiple parts.
+- **Single-part per URL by design:** Multi-P videos (`?p=1`, `?p=2`), collections,
+  and favorites download only the addressed part. Enumerate each part URL in a
+  `--batch-file` when the user wants multiple parts.
 - **Explicit direct connection (`proxy = ""`):** Precedence is
   `CLI flags > config.toml > HTTPS_PROXY/HTTP_PROXY > defaults`. Setting
   `proxy = ""` in `config.toml` (or `--proxy ""`) intentionally blocks fallback
-  to environment proxy variables. Note that `socks5://` proxies automatically
-  bypass `aria2c` (which lacks SOCKS5 support) and use `yt-dlp`'s native ranged
-  downloader.
+  to environment proxy variables. Both `http(s)://` and `socks5://` proxies are
+  supported natively in Go.
 - **Bounded concurrency (`-j 1..4` / `jobs = 1..4`):** Values above `4` are
   automatically clamped to `4` with staggered worker startup to avoid triggering
   Bilibili HTTP `412` anti-bot rate limits.
-- **Artifact-over-exit-code success:** `bili-dl` treats output file existence on
-  disk as ground truth and downgrades non-zero `yt-dlp` exit codes to warnings.
 
-## 5. Desktop GUI & Cross-Compiling Windows Executables
+## 5. Desktop GUI, Native Folder Picker & Cross-Compiling Windows Executables
 
 - **Launch Desktop Web UI locally:**
   ```bash
   <path/to/this/skill>/scripts/bili-dl-run.sh --gui
   ```
+- **Native Folder Picker (`POST /api/pick-dir`):** On Windows (`bili-dl-gui.exe`
+  or `bili-dl.exe --gui`), clicking **「选择保存目录...」** on the main Download
+  Studio card (or **「浏览...」** inside Settings) invokes the native Win32 COM
+  `IFileOpenDialog` (`FOS_PICKFOLDERS`, with `SHBrowseForFolderW` fallback) to
+  select and immediately persist the preferred output folder in `config.toml`.
 - **Build Windows x64 CLI (`bili-dl.exe`) + Consoleless GUI (`bili-dl-gui.exe`):**
   ```bash
   make build-windows

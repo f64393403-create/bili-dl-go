@@ -3,8 +3,9 @@
 ## 1. Hard Constraints & Dependency Direction
 
 - **Go 1.22+** with **zero third-party Go modules** (`go.mod` must never add
-  external `require` directives; TOML, CLI parsing, ANSI/VT, and Web UI are all
-  standard-library only).
+  external `require` directives; TOML, CLI parsing, WBI signing, HTTP/2 CDN
+  downloading, SOCKS5, Win32 COM folder picker, ANSI/VT, and Web UI are all
+  standard-library only with `CGO_ENABLED=0`).
 - **Strict one-way package DAG:**
   - `internal/config` is a pure leaf package (constants + `config.Message`).
   - Domain packages (`paths`, `settings`, `cookiesource`, `cookiestore`,
@@ -31,16 +32,17 @@
    - If `cookies_bilibili.txt` itself contains raw header cookies, `EnsureCookie`
      normalizes it in-place to Netscape format before validation.
 2. **foobar2000 Audio Container Standardization (`internal/ffmpeg`):**
-   - `-a` / `all` Turbo engine audio streams run `ffmpeg.RemuxAudioToM4A` (`-c:a copy -movflags +faststart`, atomic temp file); fallback `yt-dlp` downloads run `RepairAudioContainer` or single-pass `ExtractAudio`.
+   - `-a` / `all` audio streams run `ffmpeg.RemuxAudioToM4A` (`-c:a copy -movflags +faststart`, atomic temp file); progressive MP4 fallbacks use `ExtractAudio` or `RepairAudioContainer`.
    - `MuxVideoAudio` merges DASH video + audio with `-c copy` via an atomic temp file (overlapping concurrently with `RemuxAudioToM4A` in `all` mode).
-3. **Native Go Turbo Engine & `yt-dlp` Fallback (`internal/downloader`):**
-   - `wbi.go`: pure-stdlib Bilibili WBI MD5 signer (with 30-min key cache), `b23.tv` redirect + `?p=N` parser, parallel `nav` + `view` + `playurl` resolution (~0.2–0.3s), and cross-platform filename sanitizer.
+3. **Pure Native Go Multi-Stream Engine (`internal/downloader`):**
+   - `wbi.go`: pure-stdlib Bilibili WBI MD5 signer (with 30-min key cache), `b23.tv` redirect + `?p=N` parser, Bangumi PGC (`ep`/`ss`) episode resolver, parallel `nav` + `view` + `playurl` resolution (~0.2–0.3s), and cross-platform filename sanitizer.
    - `turbo.go`: 2-tier bounded-concurrency CDN mirror racer (`BaseURL`/`BackupURL` fast path + 12 UPOS mirrors rescue path) and 32-stream HTTP/2 × 2 MiB Range downloader writing directly via `os.File.WriteAt` with per-chunk mirror failover.
    - `socks5.go`: pure-stdlib HTTP/2 transport builder with RFC 1928/1929 `socks5://` dialer and cached/retried DNS lookup to prevent resolver storms.
    - `progress.go`: 4-stage `ProgressEvent` telemetry (`resolve` → `cdn` → `download` → `mux`) and Unicode block bar formatter consumed by `cli.NewCLIProgressReporter` (live TTY `\r\x1b[K` bar vs. 10% non-TTY milestones) and `webui` SSE 4-step stepper.
-   - `downloader.go`: delegates `BV`/`av` URLs to `TurboDownloadFn`, falling back seamlessly to single-pass `yt-dlp` (`--print-to-file`, `CP_ACP` Windows CJK decode, ranged HTTP chunking / `aria2c`).
-4. **Loopback Desktop Web UI Security & Cookie Reuse (`internal/webui`, `internal/cookiestore`):**
+   - `downloader.go`: top-level `Download` entrypoint delegating directly to `runNativeDownload`.
+4. **Loopback Desktop Web UI, Native Folder Picker & Cookie Reuse (`internal/webui`, `internal/cookiestore`):**
    - Binds `127.0.0.1:0` only, enforces loopback `Host` header check, exchanges launch token into an `HttpOnly; SameSite=Strict` session cookie, requires `X-Bili-CSRF: 1` on `POST /api/*`, sets `CREATE_NO_WINDOW` on Windows child processes, and auto-exits after all SSE windows close and jobs finish.
+   - `picker_windows.go` (`//go:build windows`): pure-stdlib `ole32.dll` / `shell32.dll` COM `IFileOpenDialog` (`FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR`) with `SHBrowseForFolderW` fallback, exposed via `webui.PickDirFn` and `POST /api/pick-dir` (supporting both immediate `persist: true` quick-save on the Download Studio card and `persist: false` browse inside Settings). `picker_other.go` supports macOS `osascript` and Linux `zenity`/`kdialog`.
    - `EnsureCookie` threads `Uname` directly in `EnsureResult` (single `nav` probe), and `Server` caches verified cookie state keyed by `(cookiePath, mtime, size)` for 5 minutes so starting downloads incurs zero redundant `api.bilibili.com` round-trips.
    - Batch worker count (`-j` / `--jobs`, `config.toml` `jobs`, Web UI Settings) is clamped to `[1, 4]` with staggered worker launches.
 

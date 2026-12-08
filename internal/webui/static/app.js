@@ -66,11 +66,24 @@
     return data;
   }
 
+  function syncActiveOutputDirBar() {
+    if (!appState) return;
+    const isAudioOnly = selectedMode === "a";
+    const labelEl = $("activeOutputDirLabel");
+    const pathEl = $("activeOutputDirPath");
+    const dirPath = isAudioOnly ? appState.audioDir : appState.videoDir;
+    labelEl.textContent = isAudioOnly ? "音频保存目录" : "视频保存目录";
+    pathEl.textContent = dirPath || "";
+    pathEl.title = dirPath || "";
+    $("dirSummaryHint").textContent = dirPath || "";
+  }
+
   function setActiveModeUI(mode) {
     selectedMode = mode;
     document.querySelectorAll(".mode-card").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.mode === mode);
     });
+    syncActiveOutputDirBar();
   }
 
   function renderStageStepper(stageIdx, running) {
@@ -126,32 +139,26 @@
 
     // Toolchain pill
     const tDot = $("toolchainDot");
-    const ytOK = st.toolchain.ytdlpReady;
-    const ffOK = st.toolchain.ffmpegReady;
-    const a2OK = st.toolchain.aria2cReady;
-    if (ytOK && ffOK) {
+    const ffOK = st.toolchain && st.toolchain.ffmpegReady;
+    if (ffOK) {
       tDot.className = "dot ok";
-      $("toolchainStatusText").textContent = a2OK
-        ? "yt-dlp · ffmpeg · aria2c 极速就绪"
-        : "yt-dlp · ffmpeg 就绪";
-    } else if (ytOK) {
-      tDot.className = "dot warn";
-      $("toolchainStatusText").textContent = "yt-dlp 就绪（ffmpeg 按需下载）";
+      $("toolchainStatusText").textContent = "原生 Go 多流引擎 · ffmpeg 就绪";
     } else {
       tDot.className = "dot warn";
-      $("toolchainStatusText").textContent = "首次下载将自动获取组件";
+      $("toolchainStatusText").textContent = "原生 Go 多流引擎（ffmpeg 按需下载）";
     }
 
     // Job controls
     const running = st.job && st.job.running;
     $("btnStartDownload").disabled = running;
     $("btnUpdateDeps").disabled = running;
+    $("btnPickOutputDir").disabled = running;
     $("btnCancelDownload").classList.toggle("hidden", !(running && st.job.kind === "download"));
     progressPanel.classList.toggle("running", Boolean(running));
 
     if (running) {
       if (st.job.kind === "toolchain") {
-        progressTitle.textContent = "正在更新 yt-dlp / ffmpeg 组件...";
+        progressTitle.textContent = "正在更新托管 ffmpeg 组件...";
         progressStats.textContent = "请稍候";
         progressFill.style.width = "100%";
         progressSub.textContent = "正在校验 SHA-256 并安装至本地托管目录";
@@ -163,11 +170,11 @@
       progressTitle.textContent = "空闲就绪";
       progressStats.textContent = "100%";
       progressFill.style.width = "0%";
-      progressSub.textContent = `视频目录: ${st.videoDir}`;
+      progressSub.textContent = `当前保存目录: ${selectedMode === "a" ? st.audioDir : st.videoDir}`;
       renderStageStepper(0, false);
     }
 
-    $("dirSummaryHint").textContent = st.mode === "a" ? st.audioDir : st.videoDir;
+    syncActiveOutputDirBar();
 
     // History list
     historyList.innerHTML = "";
@@ -259,6 +266,45 @@
         await apiPost("/api/open-dir", { kind: btn.dataset.openDir });
       } catch (err) {
         appendLog("error", `[错误] ${err.message}`, null);
+      }
+    });
+  });
+
+  // Native OS folder picker (main Download Studio quick picker + Settings modal browse buttons)
+  $("btnPickOutputDir").addEventListener("click", async () => {
+    const btn = $("btnPickOutputDir");
+    const kind = selectedMode === "a" ? "audio" : "video";
+    btn.disabled = true;
+    try {
+      const res = await apiPost("/api/pick-dir", { kind, persist: true });
+      if (!res.cancelled && res.state) {
+        renderState(res.state);
+      }
+    } catch (err) {
+      appendLog("error", `[目录] ${err.message}`, null);
+    } finally {
+      btn.disabled = Boolean(appState && appState.job && appState.job.running);
+    }
+  });
+
+  document.querySelectorAll("[data-pick-dir]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const kind = btn.dataset.pickDir;
+      const inputEl = $(btn.dataset.targetInput);
+      btn.disabled = true;
+      try {
+        const res = await apiPost("/api/pick-dir", {
+          kind,
+          current: inputEl ? inputEl.value : "",
+          persist: false,
+        });
+        if (!res.cancelled && res.path && inputEl) {
+          inputEl.value = res.path;
+        }
+      } catch (err) {
+        appendLog("error", `[目录] ${err.message}`, null);
+      } finally {
+        btn.disabled = false;
       }
     });
   });

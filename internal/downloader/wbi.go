@@ -27,7 +27,9 @@ var BiliAPIBaseURL = "https://api.bilibili.com"
 
 var (
 	reBVID = regexp.MustCompile(`(BV[0-9A-Za-z]{10})`)
-	reAVID = regexp.MustCompile(`(?:^|[^0-9A-Za-z])av([0-9]{2,15})(?:$|[^0-9A-Za-z])`)
+	reAVID = regexp.MustCompile(`(?:^|[^0-9A-Za-z])av([0-9]{1,15})(?:$|[^0-9A-Za-z])`)
+	reEPID = regexp.MustCompile(`(?:^|[^0-9A-Za-z])ep([0-9]{1,15})(?:$|[^0-9A-Za-z])`)
+	reSSID = regexp.MustCompile(`(?:^|[^0-9A-Za-z])ss([0-9]{1,15})(?:$|[^0-9A-Za-z])`)
 )
 
 // Standard Bilibili WBI mixin permutation table.
@@ -79,12 +81,13 @@ type resolvedMedia struct {
 type parsedVideoRef struct {
 	BVID string
 	AID  string
+	EPID string
+	SSID string
 	Page int
 }
 
-// ParseBiliVideoRef extracts a 12-char BV ID (or av numeric ID) and ?p= page
-// index from rawURL. Shortlinks like b23.tv are resolved via HTTP redirect when
-// client is provided.
+// ParseBiliVideoRef extracts a BV ID, av numeric ID, or Bangumi ep/ss ID and ?p=
+// page index from rawURL. Shortlinks like b23.tv are resolved via HTTP redirect.
 func ParseBiliVideoRef(ctx context.Context, rawURL string, client *http.Client) (parsedVideoRef, bool) {
 	target := strings.TrimSpace(rawURL)
 	if target == "" {
@@ -108,6 +111,12 @@ func ParseBiliVideoRef(ctx context.Context, rawURL string, client *http.Client) 
 
 	if m := reBVID.FindStringSubmatch(target); len(m) == 2 {
 		return parsedVideoRef{BVID: m[1], Page: page}, true
+	}
+	if m := reEPID.FindStringSubmatch(target); len(m) == 2 {
+		return parsedVideoRef{EPID: m[1], Page: page}, true
+	}
+	if m := reSSID.FindStringSubmatch(target); len(m) == 2 {
+		return parsedVideoRef{SSID: m[1], Page: page}, true
 	}
 	if m := reAVID.FindStringSubmatch(target); len(m) == 2 {
 		return parsedVideoRef{AID: m[1], Page: page}, true
@@ -282,7 +291,7 @@ func fetchWBIKeys(ctx context.Context, client *http.Client, apiBase, cookieHdr, 
 }
 
 // SanitizeFilename converts characters forbidden on Windows/macOS/Linux filesystems
-// into full-width equivalents (matching yt-dlp's cross-platform filename sanitizer).
+// into full-width equivalents so filenames remain readable and valid across OSes.
 func SanitizeFilename(title string) string {
 	repl := strings.NewReplacer(
 		"/", "／",
@@ -328,10 +337,82 @@ func codecRank(codecs string) int {
 	}
 }
 
-// ResolveBiliMedia queries Bilibili's view + WBI playurl APIs in parallel (~250ms)
-// to resolve direct DASH video/audio URLs and backup mirrors without spawning Python.
+func resolvePGCEpisode(ctx context.Context, client *http.Client, apiBase string, ref parsedVideoRef, cookieHdr, referer string) (bvid string, aid int64, cid int64, epID int64, title string, err error) {
+	q := "ep_id=" + url.QueryEscape(ref.EPID)
+	if ref.EPID == "" {
+		q = "season_id=" + url.QueryEscape(ref.SSID)
+	}
+	raw, err := biliAPIGet(ctx, client, apiBase+"/pgc/view/web/season?"+q, cookieHdr, referer)
+	if err != nil {
+		return "", 0, 0, 0, "", err
+	}
+	var season struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Result  struct {
+			SeasonTitle string `json:"season_title"`
+			Episodes    []struct {
+				ID        int64  `json:"id"`
+				AID       int64  `json:"aid"`
+				BVID      string `json:"bvid"`
+				CID       int64  `json:"cid"`
+				Title     string `json:"title"`
+				LongTitle string `json:"long_title"`
+				ShareCopy string `json:"share_copy"`
+			} `json:"episodes"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &season); err != nil {
+		return "", 0, 0, 0, "", err
+	}
+	if season.Code != 0 || len(season.Result.Episodes) == 0 {
+		return "", 0, 0, 0, "", fmt.Errorf("番剧信息解析失败 code=%d (%s)", season.Code, season.Message)
+	}
+
+	wantEP, _ := strconv.ParseInt(ref.EPID, 10, 64)
+	chosen := season.Result.Episodes[0]
+	if wantEP > 0 {
+		for _, ep := range season.Result.Episodes {
+			if ep.ID == wantEP {
+				chosen = ep
+				break
+			}
+		}
+	} else if ref.Page > 1 && ref.Page <= len(season.Result.Episodes) {
+		chosen = season.Result.Episodes[ref.Page-1]
+	}
+
+	epTitle := chosen.ShareCopy
+	if epTitle == "" {
+		epTitle = strings.TrimSpace(season.Result.SeasonTitle + " " + chosen.Title + " " + chosen.LongTitle)
+	}
+	return chosen.BVID, chosen.AID, chosen.CID, chosen.ID, epTitle, nil
+}
+
+// ResolveBiliMedia queries Bilibili's view/PGC + WBI playurl APIs in parallel (~250ms)
+// to resolve direct DASH video/audio URLs and backup mirrors natively in Go.
 func ResolveBiliMedia(ctx context.Context, client *http.Client, ref parsedVideoRef, mode string, hasFFmpeg bool, cookieHdr, referer string) (*resolvedMedia, error) {
 	apiBase := strings.TrimRight(BiliAPIBaseURL, "/")
+
+	var (
+		cid   int64
+		bvid  string
+		aid   string
+		epID  int64
+		title string
+	)
+
+	if ref.EPID != "" || ref.SSID != "" {
+		var aidNum int64
+		var pgcErr error
+		bvid, aidNum, cid, epID, title, pgcErr = resolvePGCEpisode(ctx, client, apiBase, ref, cookieHdr, referer)
+		if pgcErr != nil {
+			return nil, pgcErr
+		}
+		if aidNum > 0 {
+			aid = strconv.FormatInt(aidNum, 10)
+		}
+	}
 
 	var (
 		imgKey, subKey string
@@ -341,62 +422,69 @@ func ResolveBiliMedia(ctx context.Context, client *http.Client, ref parsedVideoR
 		wg             sync.WaitGroup
 	)
 
-	viewQuery := "bvid=" + url.QueryEscape(ref.BVID)
-	if ref.BVID == "" {
-		viewQuery = "aid=" + url.QueryEscape(ref.AID)
+	if cid == 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			imgKey, subKey, wbiErr = fetchWBIKeys(ctx, client, apiBase, cookieHdr, referer)
+		}()
+
+		viewQuery := "bvid=" + url.QueryEscape(ref.BVID)
+		if ref.BVID == "" {
+			viewQuery = "aid=" + url.QueryEscape(ref.AID)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			viewRaw, viewErr = biliAPIGet(ctx, client, apiBase+"/x/web-interface/view?"+viewQuery, cookieHdr, referer)
+		}()
+		wg.Wait()
+
+		if viewErr != nil {
+			return nil, viewErr
+		}
+		if wbiErr != nil {
+			return nil, wbiErr
+		}
 	}
 
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		imgKey, subKey, wbiErr = fetchWBIKeys(ctx, client, apiBase, cookieHdr, referer)
-	}()
-	go func() {
-		defer wg.Done()
-		viewRaw, viewErr = biliAPIGet(ctx, client, apiBase+"/x/web-interface/view?"+viewQuery, cookieHdr, referer)
-	}()
-	wg.Wait()
+	if cid == 0 {
+		var view struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+			Data    struct {
+				BVID  string `json:"bvid"`
+				Title string `json:"title"`
+				CID   int64  `json:"cid"`
+				Pages []struct {
+					Page int    `json:"page"`
+					CID  int64  `json:"cid"`
+					Part string `json:"part"`
+				} `json:"pages"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(viewRaw, &view); err != nil {
+			return nil, err
+		}
+		if view.Code != 0 || view.Data.CID == 0 {
+			return nil, fmt.Errorf("view API code=%d (%s)", view.Code, view.Message)
+		}
 
-	if viewErr != nil {
-		return nil, viewErr
-	}
-	if wbiErr != nil {
-		return nil, wbiErr
-	}
-
-	var view struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-		Data    struct {
-			BVID  string `json:"bvid"`
-			Title string `json:"title"`
-			CID   int64  `json:"cid"`
-			Pages []struct {
-				Page int    `json:"page"`
-				CID  int64  `json:"cid"`
-				Part string `json:"part"`
-			} `json:"pages"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(viewRaw, &view); err != nil {
-		return nil, err
-	}
-	if view.Code != 0 || view.Data.CID == 0 {
-		return nil, fmt.Errorf("view API code=%d (%s)", view.Code, view.Message)
-	}
-
-	cid := view.Data.CID
-	title := view.Data.Title
-	if len(view.Data.Pages) > 1 && ref.Page >= 1 {
-		for _, pg := range view.Data.Pages {
-			if pg.Page == ref.Page && pg.CID != 0 {
-				cid = pg.CID
-				if pg.Part != "" && pg.Part != title {
-					title = fmt.Sprintf("%s_p%d_%s", title, pg.Page, pg.Part)
-				} else if ref.Page > 1 {
-					title = fmt.Sprintf("%s_p%d", title, pg.Page)
+		bvid = view.Data.BVID
+		aid = ref.AID
+		cid = view.Data.CID
+		title = view.Data.Title
+		if len(view.Data.Pages) > 1 && ref.Page >= 1 {
+			for _, pg := range view.Data.Pages {
+				if pg.Page == ref.Page && pg.CID != 0 {
+					cid = pg.CID
+					if pg.Part != "" && pg.Part != title {
+						title = fmt.Sprintf("%s_p%d_%s", title, pg.Page, pg.Part)
+					} else if ref.Page > 1 {
+						title = fmt.Sprintf("%s_p%d", title, pg.Page)
+					}
+					break
 				}
-				break
 			}
 		}
 	}
@@ -407,54 +495,70 @@ func ResolveBiliMedia(ctx context.Context, client *http.Client, ref parsedVideoR
 		fnval = "1"
 	}
 
-	params := map[string]string{
-		"cid":   strconv.FormatInt(cid, 10),
-		"qn":    "127",
-		"fnval": fnval,
-		"fnver": "0",
-		"fourk": "1",
+	var playRaw []byte
+	var err error
+	if epID > 0 {
+		pgcQuery := fmt.Sprintf("cid=%d&ep_id=%d&qn=127&fnval=%s&fnver=0&fourk=1", cid, epID, fnval)
+		playRaw, err = biliAPIGet(ctx, client, apiBase+"/pgc/player/web/playurl?"+pgcQuery, cookieHdr, referer)
 	}
-	if view.Data.BVID != "" {
-		params["bvid"] = view.Data.BVID
-	} else {
-		params["avid"] = ref.AID
+	if len(playRaw) == 0 {
+		if imgKey == "" || subKey == "" {
+			imgKey, subKey, err = fetchWBIKeys(ctx, client, apiBase, cookieHdr, referer)
+			if err != nil {
+				return nil, err
+			}
+		}
+		params := map[string]string{
+			"cid":   strconv.FormatInt(cid, 10),
+			"qn":    "127",
+			"fnval": fnval,
+			"fnver": "0",
+			"fourk": "1",
+		}
+		if bvid != "" {
+			params["bvid"] = bvid
+		} else {
+			params["avid"] = aid
+		}
+		signedQuery := SignWBI(params, imgKey, subKey, time.Now().Unix())
+		playRaw, err = biliAPIGet(ctx, client, apiBase+"/x/player/wbi/playurl?"+signedQuery, cookieHdr, referer)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	signedQuery := SignWBI(params, imgKey, subKey, time.Now().Unix())
-	playRaw, err := biliAPIGet(ctx, client, apiBase+"/x/player/wbi/playurl?"+signedQuery, cookieHdr, referer)
-	if err != nil {
-		return nil, err
+	type dashPayload struct {
+		AcceptQuality     []int    `json:"accept_quality"`
+		AcceptDescription []string `json:"accept_description"`
+		Durl              []struct {
+			URL       string   `json:"url"`
+			BackupURL []string `json:"backup_url"`
+		} `json:"durl"`
+		Dash struct {
+			Video []struct {
+				ID        int      `json:"id"`
+				BaseURL   string   `json:"base_url"`
+				BackupURL []string `json:"backup_url"`
+				Bandwidth int64    `json:"bandwidth"`
+				Codecs    string   `json:"codecs"`
+				Width     int      `json:"width"`
+				Height    int      `json:"height"`
+			} `json:"video"`
+			Audio []struct {
+				ID        int      `json:"id"`
+				BaseURL   string   `json:"base_url"`
+				BackupURL []string `json:"backup_url"`
+				Bandwidth int64    `json:"bandwidth"`
+				Codecs    string   `json:"codecs"`
+			} `json:"audio"`
+		} `json:"dash"`
 	}
 
 	var play struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-		Data    struct {
-			AcceptQuality     []int    `json:"accept_quality"`
-			AcceptDescription []string `json:"accept_description"`
-			Durl              []struct {
-				URL       string   `json:"url"`
-				BackupURL []string `json:"backup_url"`
-			} `json:"durl"`
-			Dash struct {
-				Video []struct {
-					ID        int      `json:"id"`
-					BaseURL   string   `json:"base_url"`
-					BackupURL []string `json:"backup_url"`
-					Bandwidth int64    `json:"bandwidth"`
-					Codecs    string   `json:"codecs"`
-					Width     int      `json:"width"`
-					Height    int      `json:"height"`
-				} `json:"video"`
-				Audio []struct {
-					ID        int      `json:"id"`
-					BaseURL   string   `json:"base_url"`
-					BackupURL []string `json:"backup_url"`
-					Bandwidth int64    `json:"bandwidth"`
-					Codecs    string   `json:"codecs"`
-				} `json:"audio"`
-			} `json:"dash"`
-		} `json:"data"`
+		Code    int         `json:"code"`
+		Message string      `json:"message"`
+		Data    dashPayload `json:"data"`
+		Result  dashPayload `json:"result"`
 	}
 	if err := json.Unmarshal(playRaw, &play); err != nil {
 		return nil, err
@@ -463,27 +567,32 @@ func ResolveBiliMedia(ctx context.Context, client *http.Client, ref parsedVideoR
 		return nil, fmt.Errorf("playurl API code=%d (%s)", play.Code, play.Message)
 	}
 
+	payload := play.Data
+	if len(payload.Dash.Video) == 0 && len(payload.Dash.Audio) == 0 && len(payload.Durl) == 0 {
+		payload = play.Result
+	}
+
 	out := &resolvedMedia{
-		BVID:  view.Data.BVID,
+		BVID:  bvid,
 		CID:   cid,
 		Title: SanitizeFilename(title),
 	}
 
 	// Progressive durl fallback (e.g. older videos or missing ffmpeg).
-	if len(play.Data.Dash.Video) == 0 && len(play.Data.Durl) == 1 && mode != "a" {
+	if (len(payload.Dash.Video) == 0 || !hasFFmpeg) && len(payload.Durl) == 1 && mode != "a" {
 		out.Progressive = true
 		out.Video = &resolvedTrack{
-			BaseURL:   play.Data.Durl[0].URL,
-			BackupURL: play.Data.Durl[0].BackupURL,
+			BaseURL:   payload.Durl[0].URL,
+			BackupURL: payload.Durl[0].BackupURL,
 		}
 		return out, nil
 	}
 
 	if mode != "a" {
-		if len(play.Data.Dash.Video) == 0 {
+		if len(payload.Dash.Video) == 0 {
 			return nil, errors.New("未找到可用的 DASH 视频流")
 		}
-		vids := play.Data.Dash.Video
+		vids := payload.Dash.Video
 		sort.SliceStable(vids, func(i, j int) bool {
 			if vids[i].ID != vids[j].ID {
 				return vids[i].ID > vids[j].ID
@@ -504,9 +613,9 @@ func ResolveBiliMedia(ctx context.Context, client *http.Client, ref parsedVideoR
 			BaseURL:   bv.BaseURL,
 			BackupURL: bv.BackupURL,
 		}
-		for idx, qn := range play.Data.AcceptQuality {
-			if qn == bv.ID && idx < len(play.Data.AcceptDescription) {
-				out.QualityDesc = play.Data.AcceptDescription[idx]
+		for idx, qn := range payload.AcceptQuality {
+			if qn == bv.ID && idx < len(payload.AcceptDescription) {
+				out.QualityDesc = payload.AcceptDescription[idx]
 				break
 			}
 		}
@@ -515,8 +624,8 @@ func ResolveBiliMedia(ctx context.Context, client *http.Client, ref parsedVideoR
 		}
 	}
 
-	if len(play.Data.Dash.Audio) > 0 {
-		auds := play.Data.Dash.Audio
+	if len(payload.Dash.Audio) > 0 {
+		auds := payload.Dash.Audio
 		// Prefer AAC (mp4a) streams sorted by highest bitrate so M4A remuxing is lossless.
 		sort.SliceStable(auds, func(i, j int) bool {
 			iAAC := strings.HasPrefix(strings.ToLower(auds[i].Codecs), "mp4a")

@@ -106,7 +106,7 @@ func ConfigFilePath() string {
 	return filepath.Join(ConfigDir(), config.ConfigFilename)
 }
 
-// BinDir returns the per-user directory for auto-downloaded managed binaries (yt-dlp, ffmpeg):
+// BinDir returns the per-user directory for auto-downloaded managed binaries (ffmpeg):
 //   - Windows : %LOCALAPPDATA%\bili-dl\bin (fallback ConfigDir\bin)
 //   - macOS   : ~/Library/Application Support/bili-dl/bin
 //   - Linux   : $XDG_DATA_HOME/bili-dl/bin (fallback ~/.local/share/bili-dl/bin)

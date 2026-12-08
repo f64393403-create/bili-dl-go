@@ -2,8 +2,9 @@
 //
 // It binds a loopback-only HTTP server on 127.0.0.1:0 protected by a per-launch
 // session token, Host-header check, and CSRF header guard, opens an Edge/Chrome
-// --app window (or the OS default browser), streams live yt-dlp progress over SSE,
-// and exits automatically once all UI windows close and active tasks finish.
+// --app window (or the OS default browser), streams live 4-stage download progress
+// over SSE, provides native folder picker integration, and exits automatically once
+// all UI windows close and active tasks finish.
 //
 // Like cli, webui is a presentation/controller package and never imports internal/ui.
 package webui
@@ -23,7 +24,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,10 +52,7 @@ const (
 
 // Injectable domain hooks for deterministic unit testing without network or subprocesses.
 var (
-	FindYtDlpFn           = toolchain.FindYtDlp
 	FindFFmpegFn          = toolchain.FindFFmpeg
-	FindAria2cFn          = downloader.FindAria2c
-	BootstrapYtDlpFn      = toolchain.BootstrapYtDlp
 	BootstrapFFmpegFn     = toolchain.BootstrapFFmpeg
 	UpdateDepsFn          = toolchain.UpdateAll
 	EnsureCookieFn        = cookiestore.EnsureCookie
@@ -66,69 +63,6 @@ var (
 	EnsureDirFn           = paths.EnsureDir
 	BatchStagger          = 150 * time.Millisecond
 )
-
-var (
-	rePct        = regexp.MustCompile(`\[download\]\s+(\d+(?:\.\d+)?)%`)
-	reSpeed      = regexp.MustCompile(`\bat\s+([^\s]+/s)`)
-	reETA        = regexp.MustCompile(`\bETA\s+([0-9:]+)`)
-	reAria2Pct   = regexp.MustCompile(`\[#[0-9a-fA-F]+\s+[^\]]*\((\d+(?:\.\d+)?)%\)`)
-	reAria2Speed = regexp.MustCompile(`\bDL:([^\s\]]+)`)
-	reAria2ETA   = regexp.MustCompile(`\bETA:([^\s\]]+)`)
-)
-
-// ProgressInfo represents parsed fields from a yt-dlp or aria2c progress line.
-type ProgressInfo struct {
-	IsProgress bool
-	Percent    float64
-	Speed      string
-	ETA        string
-}
-
-// ParseProgressLine extracts percentage, transfer speed, and ETA from a yt-dlp
-// or aria2c output line.
-func ParseProgressLine(line string) ProgressInfo {
-	if m := rePct.FindStringSubmatch(line); len(m) >= 2 {
-		pct, err := strconv.ParseFloat(m[1], 64)
-		if err != nil {
-			return ProgressInfo{}
-		}
-		info := ProgressInfo{
-			IsProgress: true,
-			Percent:    pct,
-		}
-		if sm := reSpeed.FindStringSubmatch(line); len(sm) == 2 && !strings.Contains(sm[1], "Unknown") {
-			info.Speed = sm[1]
-		}
-		if em := reETA.FindStringSubmatch(line); len(em) == 2 {
-			info.ETA = em[1]
-		}
-		return info
-	}
-
-	if am := reAria2Pct.FindStringSubmatch(line); len(am) >= 2 {
-		pct, err := strconv.ParseFloat(am[1], 64)
-		if err != nil {
-			return ProgressInfo{}
-		}
-		info := ProgressInfo{
-			IsProgress: true,
-			Percent:    pct,
-		}
-		if sm := reAria2Speed.FindStringSubmatch(line); len(sm) == 2 {
-			sp := sm[1]
-			if !strings.HasSuffix(sp, "/s") {
-				sp += "/s"
-			}
-			info.Speed = sp
-		}
-		if em := reAria2ETA.FindStringSubmatch(line); len(em) == 2 {
-			info.ETA = em[1]
-		}
-		return info
-	}
-
-	return ProgressInfo{}
-}
 
 // Config configures a Web UI server instance.
 type Config struct {
@@ -157,14 +91,10 @@ type CookieStatus struct {
 	Checking   bool   `json:"checking"`
 }
 
-// ToolchainStatus summarizes yt-dlp, ffmpeg, and optional aria2c readiness for the UI.
+// ToolchainStatus summarizes static ffmpeg readiness for the UI.
 type ToolchainStatus struct {
-	YtDlpReady  bool   `json:"ytdlpReady"`
-	YtDlpPath   string `json:"ytdlpPath"`
 	FFmpegReady bool   `json:"ffmpegReady"`
 	FFmpegPath  string `json:"ffmpegPath"`
-	Aria2cReady bool   `json:"aria2cReady"`
-	Aria2cPath  string `json:"aria2cPath"`
 }
 
 // JobStatus tracks the currently active download or toolchain update job.
@@ -262,6 +192,7 @@ type Server struct {
 	clients       map[chan []byte]struct{}
 	everConnected bool
 	idleTimer     *time.Timer
+	pickMu        sync.Mutex
 	bgWG          sync.WaitGroup
 }
 
@@ -424,9 +355,7 @@ func (s *Server) RequestShutdown() {
 }
 
 func (s *Server) snapshotLocked() StateSnapshot {
-	yt := FindYtDlpFn()
 	ff := FindFFmpegFn()
-	a2 := FindAria2cFn()
 	hist := make([]HistoryItem, len(s.history))
 	copy(hist, s.history)
 	return StateSnapshot{
@@ -442,12 +371,8 @@ func (s *Server) snapshotLocked() StateSnapshot {
 		CookieDir:          s.cookieDir,
 		Cookie:             s.cookie,
 		Toolchain: ToolchainStatus{
-			YtDlpReady:  yt != "",
-			YtDlpPath:   yt,
 			FFmpegReady: ff != "",
 			FFmpegPath:  ff,
-			Aria2cReady: a2 != "",
-			Aria2cPath:  a2,
 		},
 		Job:     s.job,
 		History: hist,
@@ -943,7 +868,7 @@ func (s *Server) Handler() http.Handler {
 				s.mu.Unlock()
 				s.broadcastState()
 			}()
-			s.emitLog("info", "[组件] 开始检查并更新 yt-dlp 与 ffmpeg...")
+			s.emitLog("info", "[组件] 开始检查并更新托管 ffmpeg 组件...")
 			res := UpdateDepsFn(tcOpts)
 			s.emitMessages(res.Messages)
 		}()
@@ -1059,6 +984,138 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": target})
 	})
 
+	mux.HandleFunc("/api/pick-dir", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		var req struct {
+			Kind    string `json:"kind"`
+			Current string `json:"current"`
+			Persist bool   `json:"persist"`
+		}
+		if err := decodeBody(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, "无效参数")
+			return
+		}
+
+		s.mu.Lock()
+		var initialDir, title, label string
+		switch req.Kind {
+		case "video":
+			initialDir = s.videoDir
+			title = "选择视频保存目录 — bili-dl"
+			label = "视频保存目录"
+		case "audio":
+			initialDir = s.audioDir
+			title = "选择音频保存目录 — bili-dl"
+			label = "音频保存目录"
+		case "cookie":
+			initialDir = s.cookieDir
+			title = "选择 Cookie 目录 — bili-dl"
+			label = "Cookie 目录"
+		}
+		s.mu.Unlock()
+
+		if title == "" {
+			writeErr(w, http.StatusBadRequest, "未知目录类型")
+			return
+		}
+		if cur := strings.TrimSpace(req.Current); cur != "" {
+			initialDir = paths.ExpandUser(cur)
+		}
+
+		s.pickMu.Lock()
+		selected, cancelled, err := PickDirFn(initialDir, title)
+		s.pickMu.Unlock()
+
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if cancelled || strings.TrimSpace(selected) == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cancelled": true})
+			return
+		}
+
+		selected = paths.ExpandUser(strings.TrimSpace(selected))
+		if _, err := EnsureDirFn(selected); err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("无法使用目录 %s: %v", selected, err))
+			return
+		}
+
+		if !req.Persist {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":        true,
+				"cancelled": false,
+				"path":      selected,
+			})
+			return
+		}
+
+		s.mu.Lock()
+		cfgPath := s.configPath
+		oldCookieDir := s.cookieDir
+		vDir, aDir, cDir := s.videoDir, s.audioDir, s.cookieDir
+		switch req.Kind {
+		case "video":
+			vDir = selected
+		case "audio":
+			aDir = selected
+		case "cookie":
+			cDir = selected
+		}
+		modeVal := s.mode
+		insecVal := s.insecure
+		jobsVal := s.jobs
+		var proxyPtr *string
+		if s.proxyExplicitEmpty {
+			empty := ""
+			proxyPtr = &empty
+		} else if s.proxy != "" {
+			p := s.proxy
+			proxyPtr = &p
+		}
+		s.mu.Unlock()
+
+		toSave := settings.Settings{
+			Mode:      &modeVal,
+			Proxy:     proxyPtr,
+			Insecure:  &insecVal,
+			Jobs:      &jobsVal,
+			VideoDir:  &vDir,
+			AudioDir:  &aDir,
+			CookieDir: &cDir,
+		}
+		if err := settings.Save(cfgPath, toSave); err != nil {
+			writeErr(w, http.StatusInternalServerError, fmt.Sprintf("保存配置文件失败: %v", err))
+			return
+		}
+
+		s.mu.Lock()
+		s.videoDir = vDir
+		s.audioDir = aDir
+		s.cookieDir = cDir
+		snap := s.snapshotLocked()
+		s.mu.Unlock()
+
+		s.emitLog("ok", fmt.Sprintf("[目录] %s已更新 -> %s", label, selected))
+		s.broadcastState()
+		if oldCookieDir != cDir {
+			s.bgWG.Add(1)
+			go func() {
+				defer s.bgWG.Done()
+				s.RefreshCookie(false)
+			}()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"cancelled": false,
+			"path":      selected,
+			"state":     snap,
+		})
+	})
+
 	mux.HandleFunc("/api/shutdown", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -1110,24 +1167,12 @@ func (s *Server) runDownloadJob(ctx context.Context, urls []string, mode string,
 
 	tcOpts := toolchain.Options{Proxy: proxy, Insecure: insecure}
 
-	ytdlp := FindYtDlpFn()
-	if ytdlp == "" {
-		res := BootstrapYtDlpFn(tcOpts, false)
-		s.emitMessages(res.Messages)
-		ytdlp = res.Path
-	}
-	if ytdlp == "" {
-		s.emitLog("error", "[失败] 未能准备 yt-dlp，请检查网络或代理设置后重试")
-		return
-	}
-
 	ffmpegBin := FindFFmpegFn()
 	if ffmpegBin == "" {
 		res := BootstrapFFmpegFn(tcOpts, false)
 		s.emitMessages(res.Messages)
 		ffmpegBin = res.Path
 	}
-	useAria2c := FindAria2cFn() != ""
 	s.broadcastState()
 
 	cookieStatus := s.ensureCookieForJob()
@@ -1260,41 +1305,10 @@ func (s *Server) runDownloadJob(ctx context.Context, urls []string, mode string,
 				CookiePath:      BiliCookiePathFn(cookieDir),
 				Proxy:           proxy,
 				Insecure:        insecure,
-				YtDlp:           ytdlp,
 				FFmpegBin:       ffmpegBin,
-				UseAria2c:       useAria2c,
 				Context:         ctx,
 				OnProgressEvent: makeProgressEventHandler(u),
 				OnProgress: func(line string) {
-					if p := ParseProgressLine(line); p.IsProgress {
-						s.mu.Lock()
-						s.job.Stage = downloader.StageDownload
-						s.job.StageIndex = 3
-						s.job.StageLabel = "高速下载"
-						s.job.Percent = p.Percent
-						if p.Speed != "" {
-							s.job.Speed = p.Speed
-						}
-						if p.ETA != "" {
-							s.job.ETA = p.ETA
-						}
-						cur, tot := s.job.Current, s.job.Total
-						s.mu.Unlock()
-						s.broadcast(sseEvent{
-							Type:       "progress",
-							Stage:      downloader.StageDownload,
-							StageIndex: 3,
-							StageLabel: "高速下载",
-							Percent:    p.Percent,
-							Speed:      p.Speed,
-							ETA:        p.ETA,
-							Raw:        line,
-							Current:    cur,
-							Total:      tot,
-							URL:        u,
-						})
-						return
-					}
 					s.emitLog("info", line)
 				},
 			}
@@ -1352,36 +1366,10 @@ func (s *Server) runDownloadJob(ctx context.Context, urls []string, mode string,
 						CookiePath:      BiliCookiePathFn(cookieDir),
 						Proxy:           proxy,
 						Insecure:        insecure,
-						YtDlp:           ytdlp,
 						FFmpegBin:       ffmpegBin,
-						UseAria2c:       useAria2c,
 						Context:         ctx,
 						OnProgressEvent: makeProgressEventHandler(u),
 						OnProgress: func(line string) {
-							if p := ParseProgressLine(line); p.IsProgress {
-								s.mu.Lock()
-								s.job.Percent = p.Percent
-								if p.Speed != "" {
-									s.job.Speed = p.Speed
-								}
-								if p.ETA != "" {
-									s.job.ETA = p.ETA
-								}
-								s.job.CurrentURL = u
-								cur, tot := s.job.Current, s.job.Total
-								s.mu.Unlock()
-								s.broadcast(sseEvent{
-									Type:    "progress",
-									Percent: p.Percent,
-									Speed:   p.Speed,
-									ETA:     p.ETA,
-									Raw:     line,
-									Current: cur,
-									Total:   tot,
-									URL:     u,
-								})
-								return
-							}
 							s.emitLog("info", line)
 						},
 					}

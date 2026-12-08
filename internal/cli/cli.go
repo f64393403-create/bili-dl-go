@@ -35,10 +35,7 @@ import (
 // Injectable hooks for unit testing without network, subprocesses, or real TTYs.
 var (
 	Stdout            io.Writer = os.Stdout
-	FindYtDlpFn                 = toolchain.FindYtDlp
 	FindFFmpegFn                = toolchain.FindFFmpeg
-	FindAria2cFn                = downloader.FindAria2c
-	BootstrapYtDlpFn            = toolchain.BootstrapYtDlp
 	BootstrapFFmpegFn           = toolchain.BootstrapFFmpeg
 	UpdateDepsFn                = toolchain.UpdateAll
 	RunWebUIFn                  = webui.Run
@@ -226,8 +223,15 @@ func PrepareCookie(opts Options) bool {
 	return false
 }
 
+func engineLabel(ffmpegBin string) string {
+	if ffmpegBin != "" {
+		return fmt.Sprintf("原生 Go 多流加速 | ffmpeg: %s", ffmpegBin)
+	}
+	return "原生 Go 多流加速 | ffmpeg: 未安装"
+}
+
 // RunOnce executes a single URL download and emits its result messages.
-func RunOnce(opts Options, url, ytdlp, ffmpegBin string) bool {
+func RunOnce(opts Options, url, ffmpegBin string) bool {
 	videoDir := opts.VideoDir
 	if videoDir == "" {
 		videoDir = paths.DefaultVideoDir()
@@ -243,9 +247,7 @@ func RunOnce(opts Options, url, ytdlp, ffmpegBin string) bool {
 		CookiePath: BiliCookiePath(opts.CookieDir),
 		Proxy:      opts.Proxy,
 		Insecure:   opts.Insecure,
-		YtDlp:      ytdlp,
 		FFmpegBin:  ffmpegBin,
-		UseAria2c:  FindAria2cFn() != "",
 	}
 	if opts.Jobs > 1 {
 		// Suppress interleaved raw progress bars across concurrent workers.
@@ -323,7 +325,7 @@ func NewCLIProgressReporter() func(downloader.ProgressEvent) {
 
 // BatchDownload downloads multiple URLs (sequentially when Jobs <= 1, or across a
 // bounded worker pool when Jobs > 1), returning 0 if all succeed or 1 if any fail.
-func BatchDownload(opts Options, urls []string, ytdlp, ffmpegBin string) int {
+func BatchDownload(opts Options, urls []string, ffmpegBin string) int {
 	total := len(urls)
 	workers := config.ClampJobs(opts.Jobs)
 	if workers > total {
@@ -335,7 +337,7 @@ func BatchDownload(opts Options, urls []string, ytdlp, ffmpegBin string) int {
 		for i, url := range urls {
 			fmt.Fprintln(ui.Stderr)
 			ui.Info(fmt.Sprintf("[批量] (%d/%d) %s", i+1, total, url))
-			if !RunOnceFn(opts, url, ytdlp, ffmpegBin) {
+			if !RunOnceFn(opts, url, ffmpegBin) {
 				failures++
 			}
 		}
@@ -376,7 +378,7 @@ func BatchDownload(opts Options, urls []string, ytdlp, ffmpegBin string) int {
 				Emit([]config.Message{
 					{Level: "info", Text: fmt.Sprintf("[批量] (%d/%d) %s", task.idx, total, task.url)},
 				})
-				if !RunOnceFn(workerOpts, task.url, ytdlp, ffmpegBin) {
+				if !RunOnceFn(workerOpts, task.url, ffmpegBin) {
 					failures.Add(1)
 				}
 			}
@@ -395,8 +397,8 @@ func BatchDownload(opts Options, urls []string, ytdlp, ffmpegBin string) int {
 }
 
 // REPL runs the interactive prompt loop until EOF or user enters "q".
-func REPL(opts *Options, ytdlp, ffmpegBin string) int {
-	fmt.Fprintf(ui.Stderr, "使用: %s\n", ytdlp)
+func REPL(opts *Options, ffmpegBin string) int {
+	fmt.Fprintf(ui.Stderr, "引擎: %s\n", engineLabel(ffmpegBin))
 	fmt.Fprintln(ui.Stderr)
 	for {
 		label := ui.ModeLabel(opts.Mode)
@@ -423,7 +425,7 @@ func REPL(opts *Options, ytdlp, ffmpegBin string) int {
 			continue
 		}
 		fmt.Fprintln(ui.Stderr)
-		RunOnceFn(*opts, trimmed, ytdlp, ffmpegBin)
+		RunOnceFn(*opts, trimmed, ffmpegBin)
 		fmt.Fprintln(ui.Stderr)
 	}
 	fmt.Fprintln(ui.Stderr)
@@ -503,25 +505,14 @@ func mainImpl(argv []string) int {
 		return 0
 	}
 
-	// External binary checks with automatic first-run bootstrap fallback.
-	ytdlp := FindYtDlpFn()
-	if ytdlp == "" {
-		ytRes := BootstrapYtDlpFn(tcOpts, false)
-		Emit(ytRes.Messages)
-		ytdlp = ytRes.Path
-	}
-	if ytdlp == "" {
-		ui.Error("[错误] 未能准备 yt-dlp，请检查网络连接（或配置 --proxy），也可手动安装 (pip install -U yt-dlp)")
-		return 1
-	}
-
+	// Optional static ffmpeg check with automatic first-run bootstrap fallback.
 	ffmpegBin := FindFFmpegFn()
 	if ffmpegBin == "" {
 		ffRes := BootstrapFFmpegFn(tcOpts, false)
 		Emit(ffRes.Messages)
 		ffmpegBin = ffRes.Path
 		if ffmpegBin == "" && len(ffRes.Messages) == 0 {
-			ui.Warn("[警告] 未找到 ffmpeg，将跳过音频提取与容器修复")
+			ui.Warn("[警告] 未找到 ffmpeg，将使用直连渐进流并跳过音频提取与容器重封装")
 		}
 	}
 
@@ -568,18 +559,18 @@ func mainImpl(argv []string) int {
 			ui.Warn("[警告] 批量文件中没有有效 URL")
 			return 0
 		}
-		ui.Info(fmt.Sprintf("使用: %s", ytdlp))
+		ui.Info(fmt.Sprintf("引擎: %s", engineLabel(ffmpegBin)))
 		ui.Info(fmt.Sprintf("模式: %s | 批量文件: %s", ui.ModeLabel(opts.Mode), args.BatchFile))
 		fmt.Fprintln(ui.Stderr)
-		return BatchDownload(opts, urls, ytdlp, ffmpegBin)
+		return BatchDownload(opts, urls, ffmpegBin)
 	}
 
 	// Single-URL non-interactive mode.
 	if args.URL != "" {
-		ui.Info(fmt.Sprintf("使用: %s", ytdlp))
+		ui.Info(fmt.Sprintf("引擎: %s", engineLabel(ffmpegBin)))
 		ui.Info(fmt.Sprintf("模式: %s | URL: %s", ui.ModeLabel(opts.Mode), args.URL))
 		fmt.Fprintln(ui.Stderr)
-		ok := RunOnceFn(opts, args.URL, ytdlp, ffmpegBin)
+		ok := RunOnceFn(opts, args.URL, ffmpegBin)
 		fmt.Fprintln(ui.Stderr)
 		ui.Info("再见!")
 		if ok {
@@ -595,5 +586,5 @@ func mainImpl(argv []string) int {
 		return 1
 	}
 
-	return REPL(&opts, ytdlp, ffmpegBin)
+	return REPL(&opts, ffmpegBin)
 }
