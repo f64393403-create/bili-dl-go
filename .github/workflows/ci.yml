@@ -22,7 +22,7 @@ jobs:
           git diff --exit-code go.mod
           ! grep -q '^require' go.mod
       - name: Check formatting (gofmt -s)
-        run: test -z "$(gofmt -s -l cmd internal)"
+        run: test -z "$(gofmt -s -l bilidl cmd internal)"
       - name: Run cross-platform go vet
         run: |
           go vet ./...

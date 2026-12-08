@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-const defaultVersion = "0.3.0"
+const defaultVersion = "0.3.1"
 
 // Version is the semantic version of bili-dl. It may be overridden at link time via:
 //

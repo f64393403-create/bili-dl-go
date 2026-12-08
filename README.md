@@ -82,6 +82,44 @@ make build           # native ./bili-dl
 make build-windows   # Windows x64: ./bili-dl.exe + consoleless ./bili-dl-gui.exe
 ```
 
+### Option 4: Use as a Go Library (`package bilidl`)
+
+Import the public [`bilidl`](https://pkg.go.dev/github.com/f64393403-create/bili-dl-go/bilidl) SDK in any Go 1.22+ module:
+
+```bash
+go get github.com/f64393403-create/bili-dl-go@latest
+```
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/f64393403-create/bili-dl-go/bilidl"
+)
+
+func main() {
+	res, err := bilidl.Download(context.Background(), "https://www.bilibili.com/video/BV1xx411c7mD", bilidl.Options{
+		Mode:     bilidl.ModeAll, // ModeAll ("all"), ModeVideo ("v"), or ModeAudio ("a")
+		VideoDir: "./videos",
+		AudioDir: "./audio",
+		// Optional: CookieFile: "./cookie.txt", CookieText: "SESSDATA=...; bili_jct=...", Proxy: "socks5://127.0.0.1:1080"
+		OnProgress: func(ev bilidl.ProgressEvent) {
+			if ev.Done {
+				fmt.Printf("[%d/%d %s] %s\n", ev.StageIndex, ev.StageTotal, ev.StageLabel, ev.Detail)
+			}
+		},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("Saved MP4:", res.OutputPath, "M4A:", res.AudioPath)
+}
+```
+
 ## Quick Start
 
 ### 1. Configure Cookies (One-Time)
@@ -181,6 +219,7 @@ All fields are optional. Precedence:
 ## Architecture
 
 ```text
+bilidl/             # Public Go SDK: Download, BatchDownload, EnsureCookie, ImportCookie*
 cmd/
 ├── bili-dl/        # CLI + interactive REPL + --gui entry point
 └── bili-dl-gui/    # Standalone desktop GUI entry point (-H=windowsgui on Windows)

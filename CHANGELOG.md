@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-08
+
+### Added
+
+- **Public Go SDK Package (`github.com/f64393403-create/bili-dl-go/bilidl`)**:
+  - Exported `bilidl.Download`, `bilidl.BatchDownload`, `bilidl.EnsureCookie`,
+    `bilidl.ImportCookieFile`, `bilidl.ImportCookieText`, `bilidl.EnsureFFmpeg`,
+    `bilidl.FormatProgressLine`, and `bilidl.Version` so external Go modules can
+    `go get` and call the native engine directly without hitting Go's `internal/`
+    package visibility boundary.
+- Go module build-info / `-ldflags` version stamping (`config.EffectiveVersion()`),
+  `cmd/*` `pkg.go.dev` command GoDocs, pure SPDX MIT `LICENSE`, `CONTRIBUTING.md`,
+  `SECURITY.md`, and multi-arch GitHub Release artifacts (`SHA256SUMS.txt` +
+  consoleless Windows `bili-dl-gui-windows-*.exe`).
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

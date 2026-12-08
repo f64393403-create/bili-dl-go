@@ -32,10 +32,10 @@ vet:
 	GOOS=darwin GOARCH=arm64 go vet ./...
 
 fmt:
-	gofmt -s -w cmd internal
+	gofmt -s -w bilidl cmd internal
 
 lint: vet
-	test -z "$$(gofmt -s -l cmd internal)"
+	test -z "$$(gofmt -s -l bilidl cmd internal)"
 
 clean:
 	rm -f $(BINARY) $(BINARY).exe $(GUI_BINARY) $(GUI_BINARY).exe coverage.out
