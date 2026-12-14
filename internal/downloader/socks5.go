@@ -334,6 +334,43 @@ func NewHTTP11FallbackClient(base *http.Transport) *http.Client {
 	return &http.Client{Transport: tr}
 }
 
+// NewCDNStreamClient builds a dedicated multi-socket pooled HTTP/1.1 Keep-Alive
+// client for high-concurrency CDN Range transfers.
+//
+// Unlike HTTP/2 multiplexing (which funnels all 32 streams and thousands of
+// multi-GB Range chunks onto a single TCP socket subject to head-of-line
+// blocking, stream-queue starvation, and per-socket CDN flow policing), pooled
+// HTTP/1.1 gives each worker its own persistent Keep-Alive TCP connection.
+func NewCDNStreamClient(base *http.Transport) (*http.Client, *http.Transport) {
+	var tlsCfg *tls.Config
+	if base != nil && base.TLSClientConfig != nil {
+		tlsCfg = base.TLSClientConfig.Clone()
+	} else {
+		tlsCfg = &tls.Config{}
+	}
+	tlsCfg.NextProtos = []string{"http/1.1"}
+
+	tr := &http.Transport{
+		TLSHandshakeTimeout:   8 * time.Second,
+		ResponseHeaderTimeout: 12 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		DisableCompression:    true,
+		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   64,
+		ReadBufferSize:        256 * 1024,
+		WriteBufferSize:       32 * 1024,
+		TLSClientConfig:       tlsCfg,
+		TLSNextProto:          make(map[string]func(string, *tls.Conn) http.RoundTripper),
+	}
+	if base != nil {
+		tr.DialContext = base.DialContext
+		tr.Proxy = base.Proxy
+	}
+	return &http.Client{Transport: tr}, tr
+}
+
 // dialSOCKS5 implements an RFC 1928 / RFC 1929 SOCKS5 client handshake with
 // domain-name (ATYP=0x03) or IP addressing using zero external dependencies.
 func dialSOCKS5(ctx context.Context, dialer *net.Dialer, proxyAddr, user, pass, targetAddr string) (net.Conn, error) {

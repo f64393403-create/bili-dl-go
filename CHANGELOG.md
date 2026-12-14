@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-14
+
+### Fixed
+
+- **Seamless Full-Speed Multi-GB Video Downloads (`internal/downloader`)**:
+  - Added `NewCDNStreamClient` dedicated multi-socket pooled HTTP/1.1 Keep-Alive
+    transport (`MaxIdleConnsPerHost: 64`) with explicit `206 Partial Content`
+    EOF draining so all `32` concurrent workers maintain independent warm TLS
+    connections and TCP congestion windows instead of multiplexing multi-GB
+    transfers over a single HTTP/2 socket.
+  - Replaced the fixed `10s` whole-chunk wall-clock deadline with a per-read
+    inactivity watchdog (`ChunkStallTimeout = 20s`) so actively transferring
+    streams never time out with `context deadline exceeded` when per-stream
+    bandwidth dips on large files.
+  - Implemented byte-exact sub-chunk `Range` resume (`curStart += attemptWritten`)
+    so mid-chunk stalls or early connection drops preserve all already-written
+    bytes and fetch only the remaining byte tail on failover.
+  - Added shared live `mirrorPool` health scoring and `localFails`-aware mirror
+    selection so any CDN edge (e.g. `upos-hz-mirrorakam.akamaized.net`) that
+    throttles mid-transfer is immediately demoted across all 32 workers in favor
+    of healthy backup mirrors, plus automatic in-flight `HTTP 403/410` signed-URL
+    refresh for multi-hour transfers and `O(1)` atomic chunk scheduling.
+
 ## [0.3.2] - 2026-12-08
 
 ### Fixed

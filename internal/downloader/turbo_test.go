@@ -14,8 +14,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/f64393403-create/bili-dl-go/internal/config"
 	"github.com/f64393403-create/bili-dl-go/internal/downloader"
@@ -465,4 +467,291 @@ func TestSOCKS5TransportHandshake(t *testing.T) {
 	if _, badErr := downloader.BuildHTTPTransport("ftp://bad-scheme:21", false); badErr == nil {
 		t.Fatal("expected error for unsupported proxy scheme")
 	}
+}
+
+func TestHugeVideoResilienceTrickleStallResumeDemotionAndKeepAlive(t *testing.T) {
+	resetDownloaderHooks(t)
+	origAPI := downloader.BiliAPIBaseURL
+	origMirrors := downloader.UPOSMirrors
+	origStall := downloader.ChunkStallTimeout
+	t.Cleanup(func() {
+		downloader.BiliAPIBaseURL = origAPI
+		downloader.UPOSMirrors = origMirrors
+		downloader.ChunkStallTimeout = origStall
+		downloader.ResetWBICache()
+	})
+	downloader.ResetWBICache()
+	downloader.UPOSMirrors = nil
+
+	payload := make([]byte, 256*1024) // 256 KiB -> 4 chunks of 64 KiB
+	for i := range payload {
+		payload[i] = byte((i*41 + 7) % 251)
+	}
+
+	// Subtest 1: Slow trickle transfer exceeding 2x ChunkStallTimeout in total wall-clock
+	// time NEVER fails as long as bytes keep arriving within ChunkStallTimeout, AND
+	// reuses a single Keep-Alive TCP socket across all chunks.
+	t.Run("SlowTrickleAndKeepAliveReuse", func(t *testing.T) {
+		downloader.ChunkStallTimeout = 140 * time.Millisecond
+
+		var newConns atomic.Int64
+		trickleCDN := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rng := r.Header.Get("Range")
+			if strings.HasPrefix(rng, "bytes=0-524287") {
+				serveRangePayload(w, r, payload)
+				return
+			}
+			// Drip 16 KiB every 35ms -> 4 drips = ~140-175ms total per 64 KiB chunk
+			// (> ChunkStallTimeout wall-clock, while idle gap is only 35ms << 140ms).
+			parts := strings.Split(strings.TrimPrefix(rng, "bytes="), "-")
+			start, _ := strconv.Atoi(parts[0])
+			end, _ := strconv.Atoi(parts[1])
+			if end >= len(payload) {
+				end = len(payload) - 1
+			}
+			slice := payload[start : end+1]
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
+			w.WriteHeader(http.StatusPartialContent)
+			flusher, _ := w.(http.Flusher)
+			step := 16 * 1024
+			for off := 0; off < len(slice); off += step {
+				hi := off + step
+				if hi > len(slice) {
+					hi = len(slice)
+				}
+				_, _ = w.Write(slice[off:hi])
+				if flusher != nil {
+					flusher.Flush()
+				}
+				if hi < len(slice) {
+					time.Sleep(35 * time.Millisecond)
+				}
+			}
+		}))
+		trickleCDN.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+			if st == http.StateNew {
+				newConns.Add(1)
+			}
+		}
+		trickleCDN.Start()
+		defer trickleCDN.Close()
+
+		apiSrv := newMockProgBiliAPI(trickleCDN.URL+"/upgcxcode/trickle.mp4", nil)
+		defer apiSrv.Close()
+		downloader.BiliAPIBaseURL = apiSrv.URL
+
+		tmp := t.TempDir()
+		res := downloader.Download("https://www.bilibili.com/video/BV1r3CgzoEkU", downloader.DownloadConfig{
+			Mode:           "v",
+			VideoDir:       tmp,
+			AudioDir:       tmp,
+			DisableMirrors: true,
+			TurboStreams:   1,
+			TurboChunkSize: 64 * 1024,
+		})
+		if !res.Success {
+			t.Fatalf("expected slow trickle download to succeed without deadline error, got: %+v", res)
+		}
+		got, err := os.ReadFile(res.OutputPath)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("downloaded payload mismatch (err=%v, len=%d)", err, len(got))
+		}
+		if c := newConns.Load(); c > 2 {
+			t.Fatalf("expected Keep-Alive socket reuse across chunks (<= 2 TCP connections), got %d", c)
+		}
+	})
+
+	// Subtest 2: Mid-chunk stall triggers watchdog, resumes from exact sub-chunk byte offset
+	// on backup mirror, and demotes stalled primary mirror for remaining chunks.
+	t.Run("MidChunkStallSubChunkResumeAndMirrorDemotion", func(t *testing.T) {
+		downloader.ChunkStallTimeout = 130 * time.Millisecond
+
+		var mu sync.Mutex
+		var backupRanges []string
+		var primaryChunkHits atomic.Int64
+
+		backupCDN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rng := r.Header.Get("Range")
+			if rng != "bytes=0-524287" {
+				mu.Lock()
+				backupRanges = append(backupRanges, rng)
+				mu.Unlock()
+			}
+			if rng == "bytes=0-524287" {
+				// Slightly slower on Stage-2 probe so primaryCDN wins rank 0 initially.
+				time.Sleep(25 * time.Millisecond)
+			}
+			serveRangePayload(w, r, payload)
+		}))
+		defer backupCDN.Close()
+
+		primaryCDN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rng := r.Header.Get("Range")
+			if rng == "bytes=0-524287" {
+				// Fast Stage-2 sprint winner.
+				serveRangePayload(w, r, payload)
+				return
+			}
+			primaryChunkHits.Add(1)
+			// Serve first 32 KiB of the 64 KiB chunk, flush, and then stall past ChunkStallTimeout!
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-65535/%d", len(payload)))
+			w.Header().Set("Content-Length", "65536")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[:32768])
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			<-r.Context().Done()
+		}))
+		defer primaryCDN.Close()
+
+		apiSrv := newMockProgBiliAPI(
+			primaryCDN.URL+"/upgcxcode/stall.mp4",
+			[]string{backupCDN.URL + "/upgcxcode/stall.mp4"},
+		)
+		defer apiSrv.Close()
+		downloader.BiliAPIBaseURL = apiSrv.URL
+
+		tmp := t.TempDir()
+		res := downloader.Download("https://www.bilibili.com/video/BV1r3CgzoEkU", downloader.DownloadConfig{
+			Mode:           "v",
+			VideoDir:       tmp,
+			AudioDir:       tmp,
+			DisableMirrors: true,
+			TurboStreams:   1,
+			TurboChunkSize: 64 * 1024,
+		})
+		if !res.Success {
+			t.Fatalf("expected mid-chunk stall failover to succeed, got: %+v", res)
+		}
+		got, err := os.ReadFile(res.OutputPath)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("resumed file corrupted! err=%v match=%v", err, bytes.Equal(got, payload))
+		}
+		if hits := primaryChunkHits.Load(); hits != 1 {
+			t.Fatalf("expected stalled primary mirror to be demoted after 1 chunk stall, got %d hits", hits)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		foundSubChunkResume := false
+		for _, rng := range backupRanges {
+			if rng == "bytes=32768-65535" {
+				foundSubChunkResume = true
+				break
+			}
+		}
+		if !foundSubChunkResume {
+			t.Fatalf("expected byte-exact sub-chunk resume Range bytes=32768-65535 on backup mirror, got ranges: %v", backupRanges)
+		}
+	})
+
+	// Subtest 3: Mid-download HTTP 403 (expired CDN URL signature on multi-hour transfers)
+	// automatically refreshes playurl tokens in flight and finishes seamlessly.
+	t.Run("InFlightHTTP403SignedURLAutoRefresh", func(t *testing.T) {
+		downloader.ChunkStallTimeout = 2 * time.Second
+
+		var playurlCalls atomic.Int64
+		cdnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rng := r.Header.Get("Range")
+			tok := r.URL.Query().Get("token")
+			// Simulate token expiring mid-download starting at chunk 2 (offset >= 131072).
+			if tok == "old" && strings.HasPrefix(rng, "bytes=131072-") {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			serveRangePayload(w, r, payload)
+		}))
+		defer cdnSrv.Close()
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasPrefix(r.URL.Path, "/x/web-interface/nav"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"wbi_img": map[string]any{
+							"img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+							"sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
+						},
+					},
+				})
+			case strings.HasPrefix(r.URL.Path, "/x/web-interface/view"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{"bvid": "BV1r3CgzoEkU", "title": "TokenRefreshTest", "cid": 777},
+				})
+			case strings.HasPrefix(r.URL.Path, "/x/player/wbi/playurl"):
+				callIdx := playurlCalls.Add(1)
+				tok := "old"
+				if callIdx >= 2 {
+					tok = "fresh"
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"durl": []map[string]any{
+							{"url": cdnSrv.URL + "/upgcxcode/refresh.mp4?token=" + tok},
+						},
+					},
+				})
+			}
+		}))
+		defer apiSrv.Close()
+		downloader.BiliAPIBaseURL = apiSrv.URL
+
+		tmp := t.TempDir()
+		res := downloader.Download("https://www.bilibili.com/video/BV1r3CgzoEkU", downloader.DownloadConfig{
+			Mode:           "v",
+			VideoDir:       tmp,
+			AudioDir:       tmp,
+			DisableMirrors: true,
+			TurboStreams:   1,
+			TurboChunkSize: 64 * 1024,
+		})
+		if !res.Success {
+			t.Fatalf("expected HTTP 403 auto-refresh download to succeed, got: %+v", res)
+		}
+		if playurlCalls.Load() < 2 {
+			t.Fatalf("expected playurl to be refreshed on HTTP 403, calls=%d", playurlCalls.Load())
+		}
+		got, err := os.ReadFile(res.OutputPath)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("refreshed download payload mismatch: err=%v", err)
+		}
+	})
+}
+
+func newMockProgBiliAPI(primaryURL string, backupURLs []string) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/x/web-interface/nav"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"wbi_img": map[string]any{
+						"img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+						"sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
+					},
+				},
+			})
+		case strings.HasPrefix(r.URL.Path, "/x/web-interface/view"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"bvid": "BV1r3CgzoEkU", "title": "HugeResilienceTest", "cid": 1001},
+			})
+		case strings.HasPrefix(r.URL.Path, "/x/player/wbi/playurl"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"durl": []map[string]any{
+						{
+							"url":        primaryURL,
+							"backup_url": backupURLs,
+						},
+					},
+				},
+			})
+		}
+	}))
 }

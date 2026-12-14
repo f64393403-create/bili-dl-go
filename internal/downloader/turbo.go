@@ -20,33 +20,39 @@ import (
 )
 
 const (
-	// TurboChunkBytes (2 MiB) matches Bilibili/Akamai's high-speed initial burst
-	// window per Range request before long-stream traffic shaping kicks in.
+	// TurboChunkBytes (2 MiB) matches Bilibili/Akamai's high-speed burst window
+	// per Range request while keeping request count reasonable on multi-GB files.
 	TurboChunkBytes = 2 * 1024 * 1024
 
-	// TurboMaxStreams (32) multiplexes Range chunks over a warmed-up HTTP/2 (or
-	// pooled HTTP/1.1) transport to keep the link's bandwidth-delay product full.
+	// TurboMaxStreams (32) runs 32 concurrent Range workers across pooled
+	// persistent Keep-Alive connections.
 	TurboMaxStreams = 32
 
-	mirrorSprintSampleBytes = 256 * 1024
+	mirrorSprintSampleBytes = 512 * 1024
 	fastMirrorThresholdMiB  = 6.0
+	maxChunkAttempts        = 10
 )
+
+// ChunkStallTimeout is the maximum duration a Range read may sit completely
+// idle (0 bytes received) before that attempt is aborted and resumed from the
+// exact byte offset on the next healthy CDN mirror. Overridable in unit tests.
+var ChunkStallTimeout = 20 * time.Second
 
 // UPOSMirrors lists official Bilibili UPOS CDN edge clusters across mainland
 // China and overseas Anycast providers that serve identical signed /upgcxcode/ paths.
 var UPOSMirrors = []string{
-	"upos-hz-mirrorakam.akamaized.net",
 	"upos-sz-mirrorali.bilivideo.com",
 	"upos-sz-mirrorcos.bilivideo.com",
 	"upos-sz-mirror08c.bilivideo.com",
 	"upos-sz-mirror08h.bilivideo.com",
 	"upos-sz-mirror08ct.bilivideo.com",
 	"upos-sz-mirrorbos.bilivideo.com",
+	"upos-sz-mirrorhw.bilivideo.com",
 	"upos-sz-estgcos.bilivideo.com",
 	"upos-sz-estgoss.bilivideo.com",
+	"upos-hz-mirrorakam.akamaized.net",
 	"upos-sz-mirroraliov.bilivideo.com",
 	"upos-sz-mirrorcosov.bilivideo.com",
-	"upos-sz-mirrorhw.bilivideo.com",
 }
 
 type mirrorCandidate struct {
@@ -54,6 +60,14 @@ type mirrorCandidate struct {
 	URL   string
 	MiBps float64
 	Size  int64
+}
+
+func extractURLHost(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return u.Host
 }
 
 func swapURLHost(rawURL, newHost string) string {
@@ -158,7 +172,7 @@ func probeCandidateBatch(ctx context.Context, client *http.Client, cands []mirro
 			req.Header.Set("Referer", referer)
 			req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", mirrorSprintSampleBytes-1))
 
-			t0 := time.Now()
+			tReq := time.Now()
 			resp, err := client.Do(req)
 			if err != nil {
 				return
@@ -171,8 +185,11 @@ func probeCandidateBatch(ctx context.Context, client *http.Client, cands []mirro
 			if totalSize <= 0 {
 				return
 			}
+			tBody := time.Now()
 			n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, mirrorSprintSampleBytes))
-			dt := time.Since(t0).Seconds()
+			// Blend body transfer time with a small weight on TTFB so cold TLS
+			// handshakes do not unfairly penalize nearby high-bandwidth mirrors.
+			dt := time.Since(tBody).Seconds() + 0.25*tBody.Sub(tReq).Seconds()
 			if n <= 0 || dt <= 0 {
 				return
 			}
@@ -192,20 +209,20 @@ func probeCandidateBatch(ctx context.Context, client *http.Client, cands []mirro
 }
 
 // raceTrackMirrors uses a 2-tier bounded-concurrency CDN sprint:
-//   - Tier 1 probes Bilibili's GeoDNS-assigned primary + backup_url endpoints (1-3 hosts).
+//   - Tier 1 probes Bilibili's GeoDNS-assigned primary + backup_url endpoints.
 //     If the fastest assigned node already exceeds fastMirrorThresholdMiB (>= 6 MiB/s),
-//     it wins immediately in ~200ms without probing distant mirrors.
-//   - Tier 2 (rescue path for slow MCDN/PCDN or throttled edges) probes official UPOS
-//     mirrors with bounded concurrency (4 at a time) so local DNS is never overwhelmed.
+//     it wins immediately without probing distant mirrors.
+//   - Tier 2 probes official UPOS mirrors with bounded concurrency (4 at a time)
+//     and retains only verified healthy mirrors so mid-file failovers never hit
+//     dead or severely throttled endpoints.
 func raceTrackMirrors(ctx context.Context, client *http.Client, track *resolvedTrack, referer string, enableMirrors bool) ([]string, string, int64, error) {
 	primaryCands := buildCandidateURLs(track, false)
 	if len(primaryCands) == 0 {
 		return nil, "", 0, errors.New("无可用流地址")
 	}
 
-	winners := probeCandidateBatch(ctx, client, primaryCands, referer, 3*time.Second, 3)
+	winners := probeCandidateBatch(ctx, client, primaryCands, referer, 4*time.Second, 3)
 
-	// Only sweep extra UPOS mirrors if primary/backup mirrors failed or were slow (< 6 MiB/s).
 	if enableMirrors && (len(winners) == 0 || winners[0].MiBps < fastMirrorThresholdMiB) {
 		allCands := buildCandidateURLs(track, true)
 		if len(allCands) > len(primaryCands) {
@@ -218,9 +235,15 @@ func raceTrackMirrors(ctx context.Context, client *http.Client, track *resolvedT
 	}
 
 	if len(winners) == 0 {
-		size, err := probeExactSize(ctx, client, primaryCands[0].URL, referer)
-		if err != nil {
-			return nil, "", 0, err
+		var size int64
+		var lastErr error
+		for _, c := range primaryCands {
+			if size, lastErr = probeExactSize(ctx, client, c.URL, referer); lastErr == nil && size > 0 {
+				break
+			}
+		}
+		if size <= 0 {
+			return nil, "", 0, lastErr
 		}
 		urls := make([]string, 0, len(primaryCands))
 		for _, c := range primaryCands {
@@ -229,15 +252,35 @@ func raceTrackMirrors(ctx context.Context, client *http.Client, track *resolvedT
 		return urls, primaryCands[0].Host, size, nil
 	}
 
-	seen := make(map[string]struct{}, len(winners)+len(primaryCands))
-	orderedURLs := make([]string, 0, len(winners)+len(primaryCands))
-	for _, w := range winners {
-		seen[w.URL] = struct{}{}
-		orderedURLs = append(orderedURLs, w.URL)
-	}
+	bestMiBps := winners[0].MiBps
+	minHealthyMiBps := max(0.4, bestMiBps*0.10)
+	primaryHosts := make(map[string]struct{}, len(primaryCands))
 	for _, c := range primaryCands {
-		if _, ok := seen[c.URL]; !ok {
-			orderedURLs = append(orderedURLs, c.URL)
+		primaryHosts[strings.ToLower(c.Host)] = struct{}{}
+	}
+
+	seen := make(map[string]struct{}, len(winners)+len(primaryCands))
+	orderedURLs := make([]string, 0, 8)
+	for _, w := range winners {
+		_, isOfficialAssigned := primaryHosts[strings.ToLower(w.Host)]
+		if len(orderedURLs) > 0 && !isOfficialAssigned && w.MiBps < minHealthyMiBps {
+			continue
+		}
+		if _, ok := seen[w.URL]; !ok {
+			seen[w.URL] = struct{}{}
+			orderedURLs = append(orderedURLs, w.URL)
+			if len(orderedURLs) >= 8 {
+				break
+			}
+		}
+	}
+	// Ensure official playurl backup URLs are available if fewer than 2 mirrors passed sprint.
+	if len(orderedURLs) < 2 {
+		for _, c := range primaryCands {
+			if _, ok := seen[c.URL]; !ok {
+				seen[c.URL] = struct{}{}
+				orderedURLs = append(orderedURLs, c.URL)
+			}
 		}
 	}
 	return orderedURLs, winners[0].Host, winners[0].Size, nil
@@ -269,10 +312,9 @@ func probeExactSize(ctx context.Context, client *http.Client, streamURL, referer
 	return size, nil
 }
 
-func alignAudioCandidates(track *resolvedTrack, preferredHost string, enableMirrors bool) []string {
+func alignCandidatesByHost(track *resolvedTrack, preferredHost string, enableMirrors bool) []string {
 	cands := buildCandidateURLs(track, enableMirrors)
 	var urls []string
-	// Put preferredHost (winner of video CDN sprint) first if present.
 	for _, c := range cands {
 		if strings.EqualFold(c.Host, preferredHost) {
 			urls = append(urls, c.URL)
@@ -286,22 +328,187 @@ func alignAudioCandidates(track *resolvedTrack, preferredHost string, enableMirr
 	return urls
 }
 
+// mirrorPool tracks live CDN mirror health across all concurrent workers so a
+// mirror that degrades or throttles mid-way through a multi-GB video is
+// immediately demoted across all workers, and expired signed URLs (HTTP 403/410)
+// can be refreshed transparently in flight.
+type mirrorPool struct {
+	mu        sync.RWMutex
+	urls      []string
+	hosts     []string
+	penalties []int64
+
+	refreshMu sync.Mutex
+	refreshed time.Time
+	refreshFn func(context.Context) ([]string, error)
+}
+
+func newMirrorPool(urls []string, refreshFn func(context.Context) ([]string, error)) *mirrorPool {
+	hosts := make([]string, len(urls))
+	for i, u := range urls {
+		hosts[i] = extractURLHost(u)
+	}
+	return &mirrorPool{
+		urls:      append([]string(nil), urls...),
+		hosts:     hosts,
+		penalties: make([]int64, len(urls)),
+		refreshFn: refreshFn,
+	}
+}
+
+func (p *mirrorPool) count() int {
+	p.mu.RLock()
+	n := len(p.urls)
+	p.mu.RUnlock()
+	return n
+}
+
+// pickURL selects the best mirror minimizing:
+//  1. localFails[i] (never immediately retry a mirror that already failed on this chunk
+//     while untried mirrors remain),
+//  2. global penalties[i] (prefer globally healthy mirrors across all 32 workers),
+//  3. original Stage-2 speed rank i.
+func (p *mirrorPool) pickURL(localFails []int) (targetURL, host string, idx int) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	n := len(p.urls)
+	if n == 0 {
+		return "", "", -1
+	}
+	bestIdx := 0
+	bestLF := 0
+	if len(localFails) > 0 {
+		bestLF = localFails[0]
+	}
+	bestPen := p.penalties[0]
+	if bestLF == 0 && bestPen == 0 {
+		return p.urls[0], p.hosts[0], 0
+	}
+	for i := 1; i < n; i++ {
+		lf := 0
+		if i < len(localFails) {
+			lf = localFails[i]
+		}
+		pen := p.penalties[i]
+		if lf < bestLF || (lf == bestLF && pen < bestPen) {
+			bestIdx = i
+			bestLF = lf
+			bestPen = pen
+		}
+	}
+	return p.urls[bestIdx], p.hosts[bestIdx], bestIdx
+}
+
+func (p *mirrorPool) bestHost() string {
+	_, h, _ := p.pickURL(nil)
+	return h
+}
+
+func (p *mirrorPool) recordSuccess(idx int) {
+	p.mu.RLock()
+	needsDecay := idx >= 0 && idx < len(p.penalties) && p.penalties[idx] > 0
+	p.mu.RUnlock()
+	if !needsDecay {
+		return
+	}
+	p.mu.Lock()
+	if idx >= 0 && idx < len(p.penalties) && p.penalties[idx] > 0 {
+		p.penalties[idx]--
+	}
+	p.mu.Unlock()
+}
+
+func (p *mirrorPool) recordFailure(idx int, statusCode int) {
+	var host string
+	p.mu.Lock()
+	if idx >= 0 && idx < len(p.penalties) {
+		delta := int64(4)
+		if statusCode == http.StatusForbidden || statusCode == http.StatusTooManyRequests || statusCode >= 500 {
+			delta = 8
+		}
+		p.penalties[idx] += delta
+		if p.penalties[idx] > 200 {
+			p.penalties[idx] = 200
+		}
+		host = p.hosts[idx]
+	}
+	p.mu.Unlock()
+	if host != "" {
+		FlushDNSCache(host)
+	}
+}
+
+func (p *mirrorPool) maybeRefreshSignedURLs(ctx context.Context) bool {
+	if p.refreshFn == nil || ctx.Err() != nil {
+		return false
+	}
+	p.refreshMu.Lock()
+	defer p.refreshMu.Unlock()
+	if !p.refreshed.IsZero() && time.Since(p.refreshed) < 30*time.Second {
+		return true
+	}
+	freshURLs, err := p.refreshFn(ctx)
+	if err != nil || len(freshURLs) == 0 {
+		return false
+	}
+	hosts := make([]string, len(freshURLs))
+	for i, u := range freshURLs {
+		hosts[i] = extractURLHost(u)
+	}
+	p.mu.Lock()
+	p.urls = freshURLs
+	p.hosts = hosts
+	p.penalties = make([]int64, len(freshURLs))
+	p.refreshed = time.Now()
+	p.mu.Unlock()
+	return true
+}
+
 type rangeChunk struct {
 	file  *os.File
-	urls  []string
+	pool  *mirrorPool
 	start int64
 	end   int64
 }
 
 type partSpec struct {
 	partPath string
-	urls     []string
+	pool     *mirrorPool
 	size     int64
 }
 
+type openPartTrack struct {
+	file       *os.File
+	pool       *mirrorPool
+	size       int64
+	numChunks  int64
+	firstChunk int64
+}
+
+func chunkForGlobalIndex(tracks []openPartTrack, globalIdx, chunkBytes int64) rangeChunk {
+	for i := range tracks {
+		t := &tracks[i]
+		if globalIdx >= t.firstChunk && globalIdx < t.firstChunk+t.numChunks {
+			localIdx := globalIdx - t.firstChunk
+			start := localIdx * chunkBytes
+			end := start + chunkBytes - 1
+			if end >= t.size {
+				end = t.size - 1
+			}
+			return rangeChunk{
+				file:  t.file,
+				pool:  t.pool,
+				start: start,
+				end:   end,
+			}
+		}
+	}
+	return rangeChunk{}
+}
+
 // downloadPartsParallel downloads one or more pre-sized media tracks (e.g. video
-// + audio simultaneously) over a shared pool of multiplexed HTTP/2 Range workers,
-// writing directly to target file offsets via WriteAt (zero chunk-merge overhead).
+// + audio simultaneously) over 32 pooled persistent Keep-Alive workers using an
+// O(1)-memory atomic chunk cursor, writing directly via WriteAt.
 func downloadPartsParallel(
 	ctx context.Context,
 	client *http.Client,
@@ -320,15 +527,19 @@ func downloadPartsParallel(
 	}
 
 	var totalBytes int64
+	var totalChunks int64
 	var openFiles []*os.File
+	var tracks []openPartTrack
 	defer func() {
 		for _, f := range openFiles {
 			_ = f.Close()
 		}
 	}()
 
-	var allChunks []rangeChunk
 	for _, p := range parts {
+		if p.size <= 0 {
+			continue
+		}
 		if err := os.MkdirAll(filepath.Dir(p.partPath), 0o755); err != nil {
 			return err
 		}
@@ -341,42 +552,34 @@ func downloadPartsParallel(
 			return err
 		}
 		openFiles = append(openFiles, f)
+		nChunks := (p.size + chunkBytes - 1) / chunkBytes
+		tracks = append(tracks, openPartTrack{
+			file:       f,
+			pool:       p.pool,
+			size:       p.size,
+			numChunks:  nChunks,
+			firstChunk: totalChunks,
+		})
+		totalChunks += nChunks
 		totalBytes += p.size
-
-		for off := int64(0); off < p.size; off += chunkBytes {
-			end := off + chunkBytes - 1
-			if end >= p.size {
-				end = p.size - 1
-			}
-			allChunks = append(allChunks, rangeChunk{
-				file:  f,
-				urls:  p.urls,
-				start: off,
-				end:   end,
-			})
-		}
 	}
 
-	if len(allChunks) == 0 {
+	if totalChunks == 0 {
 		return errors.New("空媒体流")
 	}
 
 	workers := maxStreams
-	if workers > len(allChunks) {
-		workers = len(allChunks)
+	if int64(workers) > totalChunks {
+		workers = int(totalChunks)
 	}
 
 	dlCtx, cancelDL := context.WithCancel(ctx)
 	defer cancelDL()
 
-	chunkCh := make(chan rangeChunk, len(allChunks))
-	for _, c := range allChunks {
-		chunkCh <- c
-	}
-	close(chunkCh)
-
+	var nextChunk atomic.Int64
 	var downloaded atomic.Int64
 	startTime := time.Now()
+	primaryPool := tracks[0].pool
 
 	// Progress ticker goroutine (~8 updates/sec) for smooth visual progress bars.
 	stopProgress := make(chan struct{})
@@ -414,6 +617,12 @@ func downloadPartsParallel(
 			if spd > 1 && totalBytes > cur {
 				eta = int(float64(totalBytes-cur) / spd)
 			}
+			activeHost := winnerHost
+			if primaryPool != nil {
+				if bh := primaryPool.bestHost(); bh != "" {
+					activeHost = bh
+				}
+			}
 			emitEvent(ProgressEvent{
 				Stage:      StageDownload,
 				StageIndex: 3,
@@ -424,7 +633,7 @@ func downloadPartsParallel(
 				TotalBytes: totalBytes,
 				SpeedBPS:   spd,
 				ETASeconds: eta,
-				CDNHost:    winnerHost,
+				CDNHost:    activeHost,
 				Streams:    workers,
 				Done:       done,
 			})
@@ -452,10 +661,15 @@ func downloadPartsParallel(
 		go func() {
 			defer wg.Done()
 			buf := make([]byte, 128*1024)
-			for job := range chunkCh {
+			for {
 				if dlCtx.Err() != nil {
 					return
 				}
+				idx := nextChunk.Add(1) - 1
+				if idx >= totalChunks {
+					return
+				}
+				job := chunkForGlobalIndex(tracks, idx, chunkBytes)
 				if err := fetchChunkWithFailover(dlCtx, client, job, referer, buf, &downloaded); err != nil {
 					if ctx.Err() == nil {
 						errOnce.Do(func() {
@@ -492,6 +706,12 @@ func downloadPartsParallel(
 		if el > 0 {
 			avgSpd = float64(totalBytes) / el
 		}
+		activeHost := winnerHost
+		if primaryPool != nil {
+			if bh := primaryPool.bestHost(); bh != "" {
+				activeHost = bh
+			}
+		}
 		emitEvent(ProgressEvent{
 			Stage:      StageDownload,
 			StageIndex: 3,
@@ -502,7 +722,7 @@ func downloadPartsParallel(
 			TotalBytes: totalBytes,
 			SpeedBPS:   avgSpd,
 			ETASeconds: 0,
-			CDNHost:    winnerHost,
+			CDNHost:    activeHost,
 			Streams:    workers,
 			Done:       true,
 		})
@@ -510,6 +730,25 @@ func downloadPartsParallel(
 	return nil
 }
 
+func backoffSleep(ctx context.Context, attempt int) {
+	d := time.Duration(attempt+1) * 150 * time.Millisecond
+	if d > 1500*time.Millisecond {
+		d = 1500 * time.Millisecond
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
+}
+
+// fetchChunkWithFailover streams a Range slice into job.file using:
+//   - Per-read stall detection (cancelling ONLY if zero bytes arrive for
+//     ChunkStallTimeout, never killing an actively progressing transfer),
+//   - Byte-exact sub-chunk resume (advancing curStart by bytes already written
+//     so interrupted chunks never roll back or re-download completed bytes),
+//   - Live mirror health demotion and automatic HTTP 403 signed-URL refresh.
 func fetchChunkWithFailover(
 	ctx context.Context,
 	client *http.Client,
@@ -518,86 +757,197 @@ func fetchChunkWithFailover(
 	buf []byte,
 	downloaded *atomic.Int64,
 ) error {
-	want := job.end - job.start + 1
+	curStart := job.start
 	var lastErr error
+	stallLimit := ChunkStallTimeout
+	if stallLimit <= 0 {
+		stallLimit = 20 * time.Second
+	}
+	localFails := make([]int, max(1, job.pool.count()))
+	bumpLocalFail := func(idx int) {
+		if idx < 0 {
+			return
+		}
+		if idx >= len(localFails) {
+			grown := make([]int, idx+1)
+			copy(grown, localFails)
+			localFails = grown
+		}
+		localFails[idx]++
+	}
 
-	for attempt := 0; attempt < 4; attempt++ {
+	for attempt := 0; attempt < maxChunkAttempts && curStart <= job.end; {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		// Attempt 0 uses the fastest winning mirror; retries rotate across backup CDN mirrors!
-		targetURL := job.urls[attempt%len(job.urls)]
-		attCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		want := job.end - curStart + 1
+		targetURL, targetHost, mirrorIdx := job.pool.pickURL(localFails)
+		if targetURL == "" {
+			return errors.New("无可用 CDN 镜像地址")
+		}
+
+		attCtx, cancelAtt := context.WithCancel(ctx)
+		var lastActivityNano atomic.Int64
+		lastActivityNano.Store(time.Now().UnixNano())
+		var stalled atomic.Bool
+
+		var wdMu sync.Mutex
+		var wdStopped bool
+		var watchdog *time.Timer
+		var checkStall func()
+		checkStall = func() {
+			wdMu.Lock()
+			defer wdMu.Unlock()
+			if wdStopped || attCtx.Err() != nil {
+				return
+			}
+			idle := time.Since(time.Unix(0, lastActivityNano.Load()))
+			if idle >= stallLimit {
+				stalled.Store(true)
+				cancelAtt()
+				return
+			}
+			if watchdog != nil {
+				watchdog.Reset(stallLimit - idle)
+			}
+		}
+		wdMu.Lock()
+		watchdog = time.AfterFunc(stallLimit, checkStall)
+		wdMu.Unlock()
+
+		stopWatchdog := func() {
+			wdMu.Lock()
+			wdStopped = true
+			if watchdog != nil {
+				watchdog.Stop()
+			}
+			wdMu.Unlock()
+			cancelAtt()
+		}
 
 		req, err := http.NewRequestWithContext(attCtx, http.MethodGet, targetURL, nil)
 		if err != nil {
-			cancel()
+			stopWatchdog()
 			return err
 		}
 		req.Header.Set("User-Agent", config.UserAgent)
 		req.Header.Set("Referer", referer)
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", job.start, job.end))
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", curStart, job.end))
 
 		resp, err := client.Do(req)
 		if err != nil {
-			cancel()
-			lastErr = err
+			wasStalled := stalled.Load()
+			stopWatchdog()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			job.pool.recordFailure(mirrorIdx, 0)
+			bumpLocalFail(mirrorIdx)
+			if wasStalled {
+				lastErr = fmt.Errorf("CDN %s 响应停滞超时", targetHost)
+			} else {
+				lastErr = err
+			}
+			backoffSleep(ctx, attempt)
+			attempt++
 			continue
 		}
-		if resp.StatusCode != http.StatusPartialContent && !(resp.StatusCode == http.StatusOK && job.start == 0) {
+		lastActivityNano.Store(time.Now().UnixNano())
+
+		if resp.StatusCode != http.StatusPartialContent && !(resp.StatusCode == http.StatusOK && curStart == 0) {
+			code := resp.StatusCode
 			_ = resp.Body.Close()
-			cancel()
-			lastErr = fmt.Errorf("CDN HTTP %d", resp.StatusCode)
+			stopWatchdog()
+			job.pool.recordFailure(mirrorIdx, code)
+			bumpLocalFail(mirrorIdx)
+			if code == http.StatusForbidden || code == http.StatusGone {
+				if job.pool.maybeRefreshSignedURLs(ctx) {
+					clear(localFails)
+				}
+			}
+			lastErr = fmt.Errorf("CDN %s HTTP %d", targetHost, code)
+			backoffSleep(ctx, attempt)
+			attempt++
 			continue
 		}
 
-		var written int64
-		var writeErr error
-		for written < want {
+		var attemptWritten int64
+		var readErr error
+		for attemptWritten < want {
 			nr, rerr := resp.Body.Read(buf)
 			if nr > 0 {
+				lastActivityNano.Store(time.Now().UnixNano())
 				toWrite := int64(nr)
-				if written+toWrite > want {
-					toWrite = want - written
+				if attemptWritten+toWrite > want {
+					toWrite = want - attemptWritten
 				}
-				if _, werr := job.file.WriteAt(buf[:toWrite], job.start+written); werr != nil {
-					writeErr = werr
-					break
+				if _, werr := job.file.WriteAt(buf[:toWrite], curStart+attemptWritten); werr != nil {
+					// Local disk I/O error (e.g. disk full) is fatal; return immediately.
+					_ = resp.Body.Close()
+					stopWatchdog()
+					return werr
 				}
-				written += toWrite
+				attemptWritten += toWrite
 				downloaded.Add(toWrite)
 			}
 			if rerr != nil {
 				if errors.Is(rerr, io.EOF) {
 					break
 				}
-				writeErr = rerr
+				readErr = rerr
 				break
 			}
 		}
+		if readErr == nil && attemptWritten == want && resp.StatusCode == http.StatusPartialContent {
+			// Consume the 0-byte io.EOF marker from Go's io.LimitedReader so
+			// net/http recycles this Keep-Alive TLS connection with its TCP cwnd intact.
+			_, _ = io.CopyN(io.Discard, resp.Body, 4096)
+		}
 		_ = resp.Body.Close()
-		cancel()
+		wasStalled := stalled.Load()
+		stopWatchdog()
 
-		if writeErr == nil && written == want {
+		// Keep all valid bytes already written via WriteAt and advance curStart!
+		curStart += attemptWritten
+		if readErr == nil && curStart > job.end {
+			job.pool.recordSuccess(mirrorIdx)
 			return nil
 		}
-		// Roll back partial byte count before retrying this chunk cleanly.
-		if written > 0 {
-			downloaded.Add(-written)
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		if writeErr != nil {
-			lastErr = writeErr
+
+		job.pool.recordFailure(mirrorIdx, 0)
+		bumpLocalFail(mirrorIdx)
+		if wasStalled {
+			lastErr = fmt.Errorf("CDN %s 分片传输停滞超时", targetHost)
+		} else if readErr != nil {
+			lastErr = readErr
 		} else {
-			lastErr = fmt.Errorf("分片不完整 (%d/%d bytes)", written, want)
+			lastErr = fmt.Errorf("CDN %s 分片连接提前断开 (剩余 %d bytes)", targetHost, job.end-curStart+1)
+		}
+
+		// If this attempt transferred >= 256 KiB of forward progress before dropping,
+		// resume immediately without burning a retry slot!
+		if attemptWritten < 256*1024 {
+			backoffSleep(ctx, attempt)
+			attempt++
 		}
 	}
-	return lastErr
+
+	if curStart <= job.end {
+		if lastErr == nil {
+			lastErr = fmt.Errorf("分片未完成 (剩余 %d bytes)", job.end-curStart+1)
+		}
+		return lastErr
+	}
+	return nil
 }
 
 // runNativeDownload executes the 4-stage native Go high-speed Bilibili pipeline:
 //  1. Parallel WBI / PGC playurl API stream resolution (~250ms, zero external tools)
 //  2. Two-tier bounded-concurrency multi-cloud UPOS CDN mirror sprint
-//  3. 32-stream HTTP/2 Range download with direct WriteAt & automatic mirror failover
+//  3. 32-stream pooled multi-socket Range download with stall watchdog, sub-chunk resume & mirror failover
 //  4. Zero-loss ffmpeg -c copy +faststart MP4/M4A container muxing
 func runNativeDownload(rawURL string, cfg DownloadConfig) DownloadResult {
 	ctx := cfg.Context
@@ -619,9 +969,9 @@ func runNativeDownload(rawURL string, cfg DownloadConfig) DownloadResult {
 	defer func() {
 		tr.CloseIdleConnections()
 	}()
-	client := &http.Client{Transport: tr}
+	apiClient := &http.Client{Transport: tr}
 
-	ref, ok := ParseBiliVideoRef(ctx, rawURL, client)
+	ref, ok := ParseBiliVideoRef(ctx, rawURL, apiClient)
 	if !ok {
 		return DownloadResult{
 			Success: false,
@@ -651,16 +1001,16 @@ func runNativeDownload(rawURL string, cfg DownloadConfig) DownloadResult {
 	})
 
 	cookieHdr := cookieHeaderFromNetscape(cfg.CookiePath)
-	media, err := ResolveBiliMedia(ctx, client, ref, cfg.Mode, cfg.FFmpegBin != "", cookieHdr, referer)
+	hasFFmpeg := cfg.FFmpegBin != ""
+	media, err := ResolveBiliMedia(ctx, apiClient, ref, cfg.Mode, hasFFmpeg, cookieHdr, referer)
 	if err != nil && cfg.Proxy == "@env" && ResolveEnvProxy() != "" && ctx.Err() == nil {
-		// Implicit environment proxy failed/timed out reaching Bilibili (e.g. a closed
-		// or GitHub-only proxy left in HTTPS_PROXY); fall back to direct connection.
+		// Implicit environment proxy failed/timed out reaching Bilibili; fall back to direct connection.
 		if directTr, dErr := BuildHTTPTransport("", cfg.Insecure); dErr == nil {
 			directClient := &http.Client{Transport: directTr}
-			if m2, err2 := ResolveBiliMedia(ctx, directClient, ref, cfg.Mode, cfg.FFmpegBin != "", cookieHdr, referer); err2 == nil {
+			if m2, err2 := ResolveBiliMedia(ctx, directClient, ref, cfg.Mode, hasFFmpeg, cookieHdr, referer); err2 == nil {
 				tr.CloseIdleConnections()
 				tr = directTr
-				client = directClient
+				apiClient = directClient
 				media = m2
 				err = nil
 			} else {
@@ -680,6 +1030,12 @@ func runNativeDownload(rawURL string, cfg DownloadConfig) DownloadResult {
 			Messages: []config.Message{{Level: "error", Text: fmt.Sprintf("[失败] 无法获取视频信息: %v", err)}},
 		}
 	}
+
+	// Dedicated multi-socket pooled HTTP/1.1 Keep-Alive client for CDN probing and
+	// 32-stream Range transfers (eliminates single-socket HTTP/2 head-of-line blocking
+	// and stream-queue starvation on multi-GB downloads).
+	cdnClient, cdnTr := NewCDNStreamClient(tr)
+	defer cdnTr.CloseIdleConnections()
 
 	qualInfo := media.Title
 	if media.QualityDesc != "" {
@@ -715,7 +1071,7 @@ func runNativeDownload(rawURL string, cfg DownloadConfig) DownloadResult {
 	)
 
 	if cfg.Mode == "a" {
-		uList, host, sz, raceErr := raceTrackMirrors(ctx, client, media.Audio, referer, enableMirrors)
+		uList, host, sz, raceErr := raceTrackMirrors(ctx, cdnClient, media.Audio, referer, enableMirrors)
 		if raceErr != nil {
 			if ctx.Err() != nil {
 				return DownloadResult{
@@ -730,7 +1086,7 @@ func runNativeDownload(rawURL string, cfg DownloadConfig) DownloadResult {
 		}
 		audioURLs, winnerHost, audioSize = uList, host, sz
 	} else {
-		uList, host, sz, raceErr := raceTrackMirrors(ctx, client, media.Video, referer, enableMirrors)
+		uList, host, sz, raceErr := raceTrackMirrors(ctx, cdnClient, media.Video, referer, enableMirrors)
 		if raceErr != nil {
 			if ctx.Err() != nil {
 				return DownloadResult{
@@ -746,10 +1102,10 @@ func runNativeDownload(rawURL string, cfg DownloadConfig) DownloadResult {
 		videoURLs, winnerHost, videoSize = uList, host, sz
 
 		if !media.Progressive && media.Audio != nil {
-			audioURLs = alignAudioCandidates(media.Audio, winnerHost, enableMirrors)
+			audioURLs = alignCandidatesByHost(media.Audio, winnerHost, enableMirrors)
 			var aErr error
 			for _, au := range audioURLs {
-				if audioSize, aErr = probeExactSize(ctx, client, au, referer); aErr == nil && audioSize > 0 {
+				if audioSize, aErr = probeExactSize(ctx, cdnClient, au, referer); aErr == nil && audioSize > 0 {
 					break
 				}
 			}
@@ -773,7 +1129,23 @@ func runNativeDownload(rawURL string, cfg DownloadConfig) DownloadResult {
 		Done:       true,
 	})
 
-	// Stage 3/4: Parallel Multi-Stream HTTP/2 Range Download
+	// Build refresh callbacks in case a multi-hour download outlives CDN URL signature expiry (HTTP 403).
+	refreshVideoFn := func(rctx context.Context) ([]string, error) {
+		m, rerr := ResolveBiliMedia(rctx, apiClient, ref, cfg.Mode, hasFFmpeg, cookieHdr, referer)
+		if rerr != nil || m.Video == nil {
+			return nil, fmt.Errorf("refresh video URL failed: %w", rerr)
+		}
+		return alignCandidatesByHost(m.Video, winnerHost, enableMirrors), nil
+	}
+	refreshAudioFn := func(rctx context.Context) ([]string, error) {
+		m, rerr := ResolveBiliMedia(rctx, apiClient, ref, cfg.Mode, hasFFmpeg, cookieHdr, referer)
+		if rerr != nil || m.Audio == nil {
+			return nil, fmt.Errorf("refresh audio URL failed: %w", rerr)
+		}
+		return alignCandidatesByHost(m.Audio, winnerHost, enableMirrors), nil
+	}
+
+	// Stage 3/4: Parallel 32-Stream Multi-Socket Range Download
 	var parts []partSpec
 	var videoPart, audioPart string
 	var finalVideoPath, finalAudioPath string
@@ -781,18 +1153,34 @@ func runNativeDownload(rawURL string, cfg DownloadConfig) DownloadResult {
 	if cfg.Mode == "a" {
 		finalAudioPath = filepath.Join(cfg.AudioDir, media.Title+".m4a")
 		audioPart = finalAudioPath + ".part"
-		parts = append(parts, partSpec{partPath: audioPart, urls: audioURLs, size: audioSize})
+		parts = append(parts, partSpec{
+			partPath: audioPart,
+			pool:     newMirrorPool(audioURLs, refreshAudioFn),
+			size:     audioSize,
+		})
 	} else if media.Progressive {
 		finalVideoPath = filepath.Join(cfg.VideoDir, media.Title+".mp4")
 		videoPart = finalVideoPath + ".part"
-		parts = append(parts, partSpec{partPath: videoPart, urls: videoURLs, size: videoSize})
+		parts = append(parts, partSpec{
+			partPath: videoPart,
+			pool:     newMirrorPool(videoURLs, refreshVideoFn),
+			size:     videoSize,
+		})
 	} else {
 		finalVideoPath = filepath.Join(cfg.VideoDir, media.Title+".mp4")
 		videoPart = filepath.Join(cfg.VideoDir, fmt.Sprintf(".%s.video.m4s.part", media.Title))
 		audioPart = filepath.Join(cfg.VideoDir, fmt.Sprintf(".%s.audio.m4s.part", media.Title))
 		parts = append(parts,
-			partSpec{partPath: videoPart, urls: videoURLs, size: videoSize},
-			partSpec{partPath: audioPart, urls: audioURLs, size: audioSize},
+			partSpec{
+				partPath: videoPart,
+				pool:     newMirrorPool(videoURLs, refreshVideoFn),
+				size:     videoSize,
+			},
+			partSpec{
+				partPath: audioPart,
+				pool:     newMirrorPool(audioURLs, refreshAudioFn),
+				size:     audioSize,
+			},
 		)
 		if cfg.Mode == "all" {
 			finalAudioPath = filepath.Join(cfg.AudioDir, media.Title+".m4a")
@@ -809,7 +1197,7 @@ func runNativeDownload(rawURL string, cfg DownloadConfig) DownloadResult {
 	}
 
 	dlStart := time.Now()
-	err = downloadPartsParallel(ctx, client, parts, referer, winnerHost, cfg.TurboStreams, cfg.TurboChunkSize, emitEv)
+	err = downloadPartsParallel(ctx, cdnClient, parts, referer, winnerHost, cfg.TurboStreams, cfg.TurboChunkSize, emitEv)
 	if err != nil {
 		cleanupParts()
 		if ctx.Err() != nil {
